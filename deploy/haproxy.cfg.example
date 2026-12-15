@@ -1,0 +1,42 @@
+# HAProxy reverse-proxy -> nodeguard
+#
+# nodeguard listens on 127.0.0.1:18657 (RPC) and 127.0.0.1:18317 (LCD).
+# HAProxy terminates TLS and forwards traffic with real client IP.
+#
+# Note: HAProxy expects a combined cert+key PEM file for the ssl crt option.
+
+global
+    maxconn 4096
+
+defaults
+    mode    http
+    timeout connect 5s
+    timeout client  60s
+    timeout server  60s
+    timeout tunnel  1h
+
+frontend https_in
+    bind *:443 ssl crt /etc/ssl/certs/combined.pem
+
+    acl is_rpc hdr(host) -i rpc.example.com
+    acl is_lcd hdr(host) -i lcd.example.com
+    acl is_health path /_health
+
+    http-request deny deny_status 404 if is_health
+
+    http-request del-header X-Forwarded-For
+    http-request del-header X-Real-IP
+    option forwardfor
+
+    use_backend nodeguard_rpc if is_rpc
+    use_backend nodeguard_lcd if is_lcd
+
+backend nodeguard_rpc
+    option httpchk GET /_health
+    http-check expect status 200
+    server guard 127.0.0.1:18657 check
+
+backend nodeguard_lcd
+    option httpchk GET /_health
+    http-check expect status 200
+    server guard 127.0.0.1:18317 check

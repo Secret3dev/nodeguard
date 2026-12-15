@@ -1,0 +1,22 @@
+[Unit]
+Description=nodeguard reverse-proxy guard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nodeguard -config /etc/nodeguard/config.json
+ExecReload=/usr/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

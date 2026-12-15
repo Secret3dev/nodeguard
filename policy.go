@@ -1,0 +1,745 @@
+package main
+
+// Request policy: validates every way a query reaches a Cosmos SDK / CometBFT
+// node. CometBFT serves the same methods three ways: GET /<method>?arg=...,
+// a JSON-RPC body on / (single or batch), and JSON-RPC messages on /websocket.
+// The Cosmos REST gateway and gRPC-Web share the LCD port.
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+const (
+	lcdPageLimitMax   = 500
+	txsPageLimitMax   = 100
+	boundedPageMax    = 10000
+	txsPath           = "/cosmos/tx/v1beta1/txs"
+	lcdABCIQueryPath  = "/cosmos/base/tendermint/v1beta1/abci_query"
+	grpcWebABCIQuery  = "/cosmos.base.tendermint.v1beta1.service/abciquery"
+	grpcWebTxsEvent   = "/cosmos.tx.v1beta1.service/gettxsevent"
+	grpcWebFlagTrailr = 0x80
+	grpcWebFlagCompr  = 0x01
+)
+
+type Reason string
+
+const (
+	allow            Reason = ""
+	reasonMethod     Reason = "method not served on public RPC"
+	reasonSubspace   Reason = "abci_query store subspace scans are not served"
+	reasonUnbounded  Reason = "tx and block searches need a bounded query (an exact match, no ranges, EXISTS or CONTAINS)"
+	reasonPageLimit  Reason = "pagination limit too large"
+	reasonParse      Reason = "request could not be parsed"
+	reasonNeedsBody  Reason = "request must pass the body check"
+	reasonWebSocket  Reason = "websocket must use the guarded route"
+	reasonCompressed Reason = "compressed gRPC-Web messages are not accepted"
+)
+
+func (r Reason) Status() int {
+	switch r {
+	case reasonPageLimit, reasonParse:
+		return http.StatusBadRequest
+	}
+	return http.StatusForbidden
+}
+
+// ---- method names ----------------------------------------------------------
+
+var sensitiveMethods = map[string]bool{
+	"dump_consensus_state": true,
+	"consensus_state":      true,
+	"net_info":             true,
+	"unconfirmed_txs":      true,
+	"num_unconfirmed_txs":  true,
+	"genesis":              true,
+	"genesis_chunked":      true,
+}
+
+func isSensitiveMethod(m string) bool {
+	m = strings.ToLower(strings.TrimSpace(m))
+	return sensitiveMethods[m] || strings.HasPrefix(m, "dial_") || strings.HasPrefix(m, "unsafe_")
+}
+
+var argNames = map[string][]string{
+	"abci_query":   {"path", "data", "height", "prove"},
+	"tx_search":    {"query", "prove", "page", "per_page", "order_by"},
+	"block_search": {"query", "page", "per_page", "order_by"},
+}
+
+// ---- argument rules --------------------------------------------------------
+
+func decodeRepeated(s string) string {
+	for i := 0; i < 3; i++ {
+		d, err := url.PathUnescape(s)
+		if err != nil || d == s {
+			return s
+		}
+		s = d
+	}
+	return s
+}
+
+func isBlockedABCIPath(p string) bool {
+	for _, c := range []string{p, decodeRepeated(p)} {
+		for _, seg := range strings.Split(strings.ToLower(c), "/") {
+			if strings.TrimSpace(seg) == "subspace" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var (
+	reQuoted       = regexp.MustCompile(`'[^']*'`)
+	reHeightRange  = regexp.MustCompile(`(?:tx|block)\.height(?:<|>)`)
+	reScanOperator = regexp.MustCompile(`(?:^|[^a-z0-9_.])(?:exists|contains)(?:$|[^a-z0-9_])`)
+)
+
+func isUnboundedSearch(q string) bool {
+	if strings.TrimSpace(q) == "" {
+		return true
+	}
+	for _, c := range []string{q, decodeRepeated(q)} {
+		c = strings.ToLower(c)
+		c = strings.NewReplacer(`"`, "", "`", "").Replace(c)
+		compact := strings.Join(strings.Fields(c), "")
+		if compact == "" || reHeightRange.MatchString(compact) {
+			return true
+		}
+		bare := c
+		if strings.Count(c, "'")%2 == 0 {
+			bare = reQuoted.ReplaceAllString(c, "''")
+		}
+		if strings.ContainsAny(bare, "<>") || reScanOperator.MatchString(bare) {
+			return true
+		}
+	}
+	return false
+}
+
+func uriArgCandidates(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	out := []string{raw}
+	if trimmed != raw {
+		out = append(out, trimmed)
+	}
+	if len(trimmed) >= 2 && strings.HasPrefix(strings.ToLower(trimmed), "0x") {
+		if b, err := hex.DecodeString(trimmed[2:]); err == nil {
+			out = append(out, string(b))
+		}
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		var s string
+		if json.Unmarshal([]byte(trimmed), &s) == nil {
+			out = append(out, s)
+		} else {
+			out = append(out, trimmed[1:len(trimmed)-1])
+		}
+	}
+	return out
+}
+
+func uriArgEffective(raw string) string {
+	c := uriArgCandidates(raw)
+	return c[len(c)-1]
+}
+
+func valuesFold(v url.Values, name string) []string {
+	var out []string
+	for k, vs := range v {
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			out = append(out, vs...)
+		}
+	}
+	return out
+}
+
+func checkMethodArgs(method string, args map[string][]string) Reason {
+	switch method {
+	case "abci_query":
+		for _, p := range args["path"] {
+			if isBlockedABCIPath(p) {
+				return reasonSubspace
+			}
+		}
+	case "tx_search", "block_search":
+		qs := args["query"]
+		if len(qs) == 0 {
+			return reasonUnbounded
+		}
+		for _, q := range qs {
+			if isUnboundedSearch(q) {
+				return reasonUnbounded
+			}
+		}
+	}
+	return allow
+}
+
+// ---- CometBFT URI requests (GET /<method>?...) ----------------------------
+
+func CheckRPCURI(method string, u *url.URL, form url.Values) Reason {
+	clean := strings.ToLower(path.Clean("/" + u.Path))
+	name := strings.TrimPrefix(clean, "/")
+	if name == "websocket" {
+		return reasonWebSocket
+	}
+	if isSensitiveMethod(name) {
+		return reasonMethod
+	}
+	names, ok := argNames[name]
+	if !ok {
+		return allow
+	}
+	query, _ := url.ParseQuery(u.RawQuery)
+	args := map[string][]string{}
+	for _, an := range names[:1] {
+		var raws []string
+		raws = append(raws, valuesFold(query, an)...)
+		raws = append(raws, valuesFold(form, an)...)
+		var vals []string
+		nonEmpty := false
+		for _, r := range raws {
+			for _, c := range uriArgCandidates(r) {
+				vals = append(vals, c)
+			}
+			if strings.TrimSpace(uriArgEffective(r)) != "" {
+				nonEmpty = true
+			}
+		}
+		if !nonEmpty {
+			vals = append(vals, "")
+		}
+		args[an] = vals
+	}
+	return checkMethodArgs(name, args)
+}
+
+// ---- JSON-RPC (POST / and /websocket) -------------------------------------
+
+type rpcRequest struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+func stringArg(raw json.RawMessage) (string, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return "", true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func paramsArgs(method string, params json.RawMessage) (map[string][]string, bool) {
+	names := argNames[method]
+	args := map[string][]string{}
+	params = bytes.TrimSpace(params)
+	if len(params) == 0 || bytes.Equal(params, []byte("null")) {
+		args[names[0]] = []string{""}
+		return args, true
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(params, &m) == nil {
+		an := names[0]
+		var vals []string
+		if raw, ok := m[an]; ok {
+			s, ok := stringArg(raw)
+			if !ok {
+				return nil, false
+			}
+			vals = append(vals, s)
+		} else {
+			vals = append(vals, "")
+		}
+		for k, raw := range m {
+			if k != an && strings.EqualFold(strings.TrimSpace(k), an) {
+				if s, ok := stringArg(raw); ok {
+					vals = append(vals, s)
+				} else {
+					return nil, false
+				}
+			}
+		}
+		args[an] = vals
+		return args, true
+	}
+	var a []json.RawMessage
+	if json.Unmarshal(params, &a) == nil {
+		if len(a) == 0 {
+			args[names[0]] = []string{""}
+			return args, true
+		}
+		s, ok := stringArg(a[0])
+		if !ok {
+			return nil, false
+		}
+		args[names[0]] = []string{s}
+		return args, true
+	}
+	return nil, false
+}
+
+func checkRPCRequest(req rpcRequest) Reason {
+	method := strings.ToLower(strings.TrimSpace(req.Method))
+	if method == "websocket" {
+		return reasonWebSocket
+	}
+	if isSensitiveMethod(method) {
+		return reasonMethod
+	}
+	if _, ok := argNames[method]; !ok {
+		return allow
+	}
+	args, ok := paramsArgs(method, req.Params)
+	if !ok {
+		return reasonParse
+	}
+	return checkMethodArgs(method, args)
+}
+
+type RPCVerdict struct {
+	Reason Reason
+	IDs    []json.RawMessage
+	Batch  bool
+}
+
+func CheckJSONRPC(body []byte) RPCVerdict {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return RPCVerdict{}
+	}
+	var v RPCVerdict
+	dec := json.NewDecoder(bytes.NewReader(body))
+	first := true
+	for {
+		var raw json.RawMessage
+		err := dec.Decode(&raw)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			v.Reason = reasonParse
+			return v
+		}
+		raw = bytes.TrimSpace(raw)
+		var reqs []rpcRequest
+		if len(raw) > 0 && raw[0] == '[' {
+			var elems []json.RawMessage
+			if json.Unmarshal(raw, &elems) != nil {
+				v.Reason = reasonParse
+				return v
+			}
+			if first {
+				v.Batch = true
+			}
+			for _, e := range elems {
+				var r rpcRequest
+				if json.Unmarshal(e, &r) != nil {
+					v.Reason = reasonParse
+					return v
+				}
+				reqs = append(reqs, r)
+			}
+		} else {
+			var r rpcRequest
+			if json.Unmarshal(raw, &r) != nil {
+				v.Reason = reasonParse
+				return v
+			}
+			reqs = append(reqs, r)
+		}
+		first = false
+		for _, r := range reqs {
+			v.IDs = append(v.IDs, r.ID)
+			if why := checkRPCRequest(r); why != allow && v.Reason == allow {
+				v.Reason = why
+			}
+		}
+	}
+	return v
+}
+
+func JSONRPCError(v RPCVerdict) []byte {
+	one := func(id json.RawMessage) map[string]any {
+		if len(bytes.TrimSpace(id)) == 0 {
+			id = json.RawMessage("null")
+		}
+		return map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"error": map[string]any{
+				"code":    -32600,
+				"message": "Invalid request",
+				"data":    string(v.Reason),
+			},
+		}
+	}
+	var out any
+	if v.Batch && len(v.IDs) > 0 {
+		arr := make([]any, 0, len(v.IDs))
+		for _, id := range v.IDs {
+			arr = append(arr, one(id))
+		}
+		out = arr
+	} else {
+		var id json.RawMessage
+		if len(v.IDs) > 0 {
+			id = v.IDs[0]
+		}
+		out = one(id)
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// ---- Cosmos REST (LCD) ----------------------------------------------------
+
+var boundedPagePaths = []*regexp.Regexp{
+	regexp.MustCompile(`^/cosmos/bank/v1beta1/(?:balances|spendable_balances)/[^/]+$`),
+	regexp.MustCompile(`^/cosmos/bank/v1beta1/balances/[^/]+/by_denom$`),
+	regexp.MustCompile(`^/cosmos/staking/v1beta1/validators$`),
+	regexp.MustCompile(`^/cosmos/staking/v1beta1/delegations/[^/]+$`),
+	regexp.MustCompile(`^/cosmos/staking/v1beta1/delegators/[^/]+/(?:unbonding_delegations|redelegations|validators)$`),
+	regexp.MustCompile(`^/cosmos/distribution/v1beta1/delegators/[^/]+/(?:rewards|validators)$`),
+	regexp.MustCompile(`^/cosmos/gov/v1(?:beta1)?/proposals$`),
+	regexp.MustCompile(`^/ibc/core/channel/v1/channels$`),
+	regexp.MustCompile(`^/ibc/core/connection/v1/connections$`),
+	regexp.MustCompile(`^/ibc/core/client/v1/client_states$`),
+	regexp.MustCompile(`^/ibc/apps/transfer/v1/denom_traces$`),
+}
+
+func pageLimitMax(p string) int {
+	if p == txsPath {
+		return txsPageLimitMax
+	}
+	for _, re := range boundedPagePaths {
+		if re.MatchString(p) {
+			return boundedPageMax
+		}
+	}
+	return lcdPageLimitMax
+}
+
+func overLimit(vals []string, max int) bool {
+	for _, s := range vals {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		n, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return true
+			}
+			continue
+		}
+		if n > uint64(max) {
+			return true
+		}
+	}
+	return false
+}
+
+func CheckLCDURI(method string, u *url.URL, body bool) Reason {
+	clean := strings.ToLower(path.Clean("/" + u.Path))
+	if clean == grpcWebABCIQuery || clean == grpcWebTxsEvent {
+		if !body {
+			return reasonNeedsBody
+		}
+		return allow
+	}
+	query, _ := url.ParseQuery(u.RawQuery)
+	reading := method == http.MethodGet || method == http.MethodHead
+	if !reading {
+		return allow
+	}
+	if clean == lcdABCIQueryPath {
+		for _, p := range valuesFold(query, "path") {
+			if isBlockedABCIPath(p) {
+				return reasonSubspace
+			}
+		}
+	}
+	if clean == txsPath {
+		qs := append(valuesFold(query, "query"), valuesFold(query, "events")...)
+		nonEmpty := false
+		for _, q := range qs {
+			if strings.TrimSpace(q) == "" {
+				continue
+			}
+			nonEmpty = true
+			if isUnboundedSearch(q) {
+				return reasonUnbounded
+			}
+		}
+		if !nonEmpty {
+			return reasonUnbounded
+		}
+		if overLimit(valuesFold(query, "limit"), txsPageLimitMax) {
+			return reasonPageLimit
+		}
+	}
+	if overLimit(valuesFold(query, "pagination.limit"), pageLimitMax(clean)) {
+		return reasonPageLimit
+	}
+	return allow
+}
+
+// ---- gRPC-Web bodies ------------------------------------------------------
+
+func grpcWebMessages(contentType string, body []byte) ([][]byte, Reason) {
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil, reasonParse
+	}
+	mt = strings.ToLower(mt)
+	if strings.HasPrefix(mt, "application/grpc-web-text") {
+		clean := bytes.Map(func(r rune) rune {
+			if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+				return -1
+			}
+			return r
+		}, body)
+		dec, err := base64.StdEncoding.DecodeString(string(clean))
+		if err != nil {
+			return nil, reasonParse
+		}
+		body = dec
+	} else if !strings.HasPrefix(mt, "application/grpc-web") {
+		return nil, reasonParse
+	}
+	var out [][]byte
+	for len(body) > 0 {
+		if len(body) < 5 {
+			return nil, reasonParse
+		}
+		flag := body[0]
+		n := binary.BigEndian.Uint32(body[1:5])
+		if uint64(n) > uint64(len(body)-5) {
+			return nil, reasonParse
+		}
+		msg := body[5 : 5+n]
+		body = body[5+n:]
+		if flag&grpcWebFlagTrailr != 0 {
+			continue
+		}
+		if flag&grpcWebFlagCompr != 0 {
+			return nil, reasonCompressed
+		}
+		out = append(out, msg)
+	}
+	return out, allow
+}
+
+type pbField struct {
+	num   uint64
+	wire  uint64
+	value uint64
+	bytes []byte
+}
+
+func pbFields(b []byte) ([]pbField, bool) {
+	var out []pbField
+	for len(b) > 0 {
+		key, n := binary.Uvarint(b)
+		if n <= 0 {
+			return nil, false
+		}
+		b = b[n:]
+		f := pbField{num: key >> 3, wire: key & 7}
+		if f.num == 0 {
+			return nil, false
+		}
+		switch f.wire {
+		case 0:
+			v, n := binary.Uvarint(b)
+			if n <= 0 {
+				return nil, false
+			}
+			f.value, b = v, b[n:]
+		case 1:
+			if len(b) < 8 {
+				return nil, false
+			}
+			f.value, b = binary.LittleEndian.Uint64(b[:8]), b[8:]
+		case 2:
+			l, n := binary.Uvarint(b)
+			if n <= 0 || l > uint64(len(b)-n) {
+				return nil, false
+			}
+			f.bytes, b = b[n:n+int(l)], b[n+int(l):]
+		case 5:
+			if len(b) < 4 {
+				return nil, false
+			}
+			f.value, b = uint64(binary.LittleEndian.Uint32(b[:4])), b[4:]
+		default:
+			return nil, false
+		}
+		out = append(out, f)
+	}
+	return out, true
+}
+
+func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
+	clean := strings.ToLower(path.Clean("/" + rawPath))
+	if clean != grpcWebABCIQuery && clean != grpcWebTxsEvent {
+		return allow
+	}
+	msgs, why := grpcWebMessages(contentType, body)
+	if why != allow {
+		return why
+	}
+	if len(msgs) == 0 {
+		msgs = [][]byte{nil}
+	}
+	for _, m := range msgs {
+		fields, ok := pbFields(m)
+		if !ok {
+			return reasonParse
+		}
+		if clean == grpcWebABCIQuery {
+			for _, f := range fields {
+				if f.num == 2 && f.wire == 2 && isBlockedABCIPath(string(f.bytes)) {
+					return reasonSubspace
+				}
+			}
+			continue
+		}
+		bounded := false
+		for _, f := range fields {
+			switch {
+			case (f.num == 1 || f.num == 6) && f.wire == 2:
+				q := string(f.bytes)
+				if strings.TrimSpace(q) == "" {
+					continue
+				}
+				bounded = true
+				if isUnboundedSearch(q) {
+					return reasonUnbounded
+				}
+			case f.num == 5 && f.wire == 0:
+				if f.value > txsPageLimitMax {
+					return reasonPageLimit
+				}
+			case f.num == 2 && f.wire == 2:
+				sub, ok := pbFields(f.bytes)
+				if !ok {
+					return reasonParse
+				}
+				for _, s := range sub {
+					if s.num == 3 && s.wire == 0 && s.value > txsPageLimitMax {
+						return reasonPageLimit
+					}
+				}
+			}
+		}
+		if !bounded {
+			return reasonUnbounded
+		}
+	}
+	return allow
+}
+
+// ---- form bodies ----------------------------------------------------------
+
+func bodyForm(method, contentType string, body []byte) url.Values {
+	if method != http.MethodPost && method != http.MethodPut && method != http.MethodPatch {
+		return nil
+	}
+	if len(body) == 0 || contentType == "" {
+		return nil
+	}
+	r, err := http.NewRequest(method, "/", bytes.NewReader(body))
+	if err != nil {
+		return nil
+	}
+	r.Header.Set("Content-Type", contentType)
+	_ = r.ParseMultipartForm(int64(len(body)) + 1)
+	if r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+	}
+	return r.PostForm
+}
+
+// CheckRPC runs the full RPC policy check for one request.
+func CheckRPC(withBody bool, method, uri, contentType string, body []byte) (Reason, *RPCVerdict) {
+	if method == "" || uri == "" {
+		return reasonParse, nil
+	}
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return reasonParse, nil
+	}
+	clean := strings.ToLower(path.Clean("/" + u.Path))
+	if clean == "/" {
+		if !withBody {
+			return reasonNeedsBody, nil
+		}
+		v := CheckJSONRPC(body)
+		return v.Reason, &v
+	}
+	writes := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch
+	if writes && !withBody {
+		return reasonNeedsBody, nil
+	}
+	var form url.Values
+	if withBody {
+		form = bodyForm(method, contentType, body)
+	}
+	uriWhy := CheckRPCURI(method, u, form)
+	if withBody && len(body) > 0 {
+		trimBody := bytes.TrimSpace(body)
+		isJSON := len(trimBody) > 0 && (trimBody[0] == '{' || trimBody[0] == '[')
+		methodName := strings.TrimPrefix(clean, "/")
+		isFormToKnown := form != nil && (argNames[methodName] != nil ||
+			methodName == "broadcast_tx_sync" || methodName == "broadcast_tx_async" || methodName == "broadcast_tx_commit")
+		if isJSON || !isFormToKnown {
+			v := CheckJSONRPC(body)
+			if v.Reason != allow {
+				return v.Reason, &v
+			}
+		}
+	}
+	if uriWhy != allow {
+		return uriWhy, nil
+	}
+	return allow, nil
+}
+
+// CheckLCD runs the full LCD policy check for one request.
+func CheckLCD(withBody bool, method, uri, contentType string, body []byte) Reason {
+	if method == "" || uri == "" {
+		return reasonParse
+	}
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return reasonParse
+	}
+	if why := CheckLCDURI(method, u, withBody); why != allow {
+		return why
+	}
+	if withBody {
+		return CheckGRPCWeb(u.Path, contentType, body)
+	}
+	return allow
+}

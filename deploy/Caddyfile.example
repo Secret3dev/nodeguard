@@ -1,0 +1,38 @@
+# Caddy reverse-proxy -> nodeguard
+#
+# nodeguard listens on 127.0.0.1:18657 (RPC) and 127.0.0.1:18317 (LCD).
+# Caddy handles automatic TLS and forwards traffic with real client IP.
+
+rpc.example.com {
+	@health path /_health
+	respond @health 404
+
+	@websocket {
+		path /websocket /websocket/
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+
+	reverse_proxy @websocket 127.0.0.1:18657 {
+		header_up X-Real-IP {remote_host}
+		header_up -X-Forwarded-For
+		header_up X-Forwarded-For {remote_host}
+	}
+
+	reverse_proxy 127.0.0.1:18657 {
+		header_up X-Real-IP {remote_host}
+		header_up -X-Forwarded-For
+		header_up X-Forwarded-For {remote_host}
+	}
+}
+
+lcd.example.com {
+	@health path /_health
+	respond @health 404
+
+	reverse_proxy 127.0.0.1:18317 {
+		header_up X-Real-IP {remote_host}
+		header_up -X-Forwarded-For
+		header_up X-Forwarded-For {remote_host}
+	}
+}

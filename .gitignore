@@ -1,0 +1,5 @@
+nodeguard
+*.exe
+*.test
+*.out
+*.prof

@@ -1,0 +1,79 @@
+# nginx reverse-proxy -> nodeguard
+#
+# nodeguard listens on 127.0.0.1:18657 (RPC) and 127.0.0.1:18317 (LCD).
+# nginx terminates TLS and forwards traffic with real client IP.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      '';
+}
+
+upstream nodeguard_rpc {
+    server 127.0.0.1:18657;
+}
+
+upstream nodeguard_lcd {
+    server 127.0.0.1:18317;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name rpc.example.com;
+
+    ssl_certificate     /etc/ssl/certs/rpc.example.com.pem;
+    ssl_certificate_key /etc/ssl/private/rpc.example.com.key;
+
+    client_max_body_size 4m;
+
+    location = /_health {
+        return 404;
+    }
+
+    location / {
+        proxy_pass http://nodeguard_rpc;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~* ^/websocket/?$ {
+        proxy_pass http://nodeguard_rpc;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400s;
+    }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name lcd.example.com;
+
+    ssl_certificate     /etc/ssl/certs/lcd.example.com.pem;
+    ssl_certificate_key /etc/ssl/private/lcd.example.com.key;
+
+    client_max_body_size 4m;
+
+    location = /_health {
+        return 404;
+    }
+
+    location / {
+        proxy_pass http://nodeguard_lcd;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

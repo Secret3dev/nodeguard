@@ -1,0 +1,29 @@
+{
+  "rpc_listen": "127.0.0.1:18657",
+  "lcd_listen": "127.0.0.1:18317",
+
+  "rpc_backends": [
+    { "name": "rpc-0", "url": "http://127.0.0.1:26657", "health_url": "http://127.0.0.1:26657/status" }
+  ],
+  "lcd_backends": [
+    { "name": "lcd-0", "url": "http://127.0.0.1:1317", "health_url": "http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/syncing" }
+  ],
+
+  "trusted_proxies": [
+    "127.0.0.0/8",
+    "::1/128"
+  ],
+
+  "ws_per_ip": 16,
+  "ws_max": 1024,
+
+  "compute": {
+    "per_node_max": 5,
+    "queue_max": 64,
+    "queue_timeout_ms": 12000,
+    "backend_timeout_ms": 30000
+  },
+
+  "health_interval_ms": 10000,
+  "health_timeout_ms": 3000
+}
