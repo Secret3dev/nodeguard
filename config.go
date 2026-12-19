@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -14,6 +15,8 @@ import (
 const (
 	maxBodyBytes = 4 << 20 // 4 MiB body read limit
 	maxBackends  = 256
+	maxPools     = 64
+	maxHosts     = 256
 
 	defaultWSPerIP   = 16
 	defaultWSMax     = 1024
@@ -22,6 +25,8 @@ const (
 
 	HardPerNodeCap          = 6
 	defaultPerNodeMax       = 5
+	HardABCIPerNodeCap      = 32
+	defaultABCIPerNodeMax   = 4
 	defaultQueueMax         = 64
 	defaultQueueTimeoutMS   = 12000
 	defaultBackendTimeoutMS = 30000
@@ -29,6 +34,17 @@ const (
 	defaultHealthTimeoutMS  = 3000
 	maxQueueMax             = 10000
 	maxTimeoutMS            = 600000
+
+	defaultHealthFailThreshold = 3
+	minHealthFailThreshold     = 1
+	maxHealthFailThreshold     = 10
+
+	maxPerContractMax   = 1000
+	maxRateLimitRPS     = 100000.0
+	maxRateLimitBurst   = 100000
+	maxUARateLimitRules = 64
+	maxUAPatternsPerRule = 64
+	maxUAHostsPerRule    = 64
 )
 
 // BackendEntry is one backend in the config file.
@@ -38,27 +54,99 @@ type BackendEntry struct {
 	HealthURL string `json:"health_url"`
 }
 
-// ComputeConfig holds the bounded concurrency gate settings for /compute/ queries.
+// ComputeConfig holds the bounded concurrency and per-contract gate settings
+// for compute queries on the LCD listener.
 type ComputeConfig struct {
+	PerNodeMax       int     `json:"per_node_max"`
+	QueueMax         *int    `json:"queue_max,omitempty"`
+	QueueTimeoutMS   int     `json:"queue_timeout_ms"`
+	BackendTimeoutMS int     `json:"backend_timeout_ms"`
+	PerContractMax   int     `json:"per_contract_max,omitempty"`
+	PerContractRPS   float64 `json:"per_contract_rps,omitempty"`
+	PerContractBurst int     `json:"per_contract_burst,omitempty"`
+}
+
+// ABCIConfig holds the bounded concurrency gate settings for abci_query calls
+// on the RPC listener (both GET /abci_query and JSON-RPC POST /).
+type ABCIConfig struct {
 	PerNodeMax       int  `json:"per_node_max"`
 	QueueMax         *int `json:"queue_max,omitempty"`
 	QueueTimeoutMS   int  `json:"queue_timeout_ms"`
 	BackendTimeoutMS int  `json:"backend_timeout_ms"`
 }
 
+// PoolConfig defines one named backend pool for host-routed multi-pool setups.
+type PoolConfig struct {
+	RPCBackends []BackendEntry `json:"rpc_backends"`
+	LCDBackends []BackendEntry `json:"lcd_backends"`
+	Compute     *ComputeConfig `json:"compute,omitempty"`
+	ABCI        *ABCIConfig    `json:"abci,omitempty"`
+}
+
+// HostConfig maps a public Host header to a named pool and per-host options.
+// Unmarshals from either a JSON string ("pool-name") or an object
+// ({"pool": "pool-name", "exempt_ws_per_ip": true}).
+type HostConfig struct {
+	Pool          string `json:"pool"`
+	ExemptWSPerIP bool   `json:"exempt_ws_per_ip"`
+}
+
+func (h *HostConfig) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) > 0 && data[0] == '"' {
+		var pool string
+		if err := json.Unmarshal(data, &pool); err != nil {
+			return err
+		}
+		if strings.TrimSpace(pool) == "" {
+			return errors.New("empty pool name")
+		}
+		*h = HostConfig{Pool: strings.TrimSpace(pool)}
+		return nil
+	}
+	var raw struct {
+		Pool          string `json:"pool"`
+		ExemptWSPerIP bool   `json:"exempt_ws_per_ip"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	*h = HostConfig{Pool: strings.TrimSpace(raw.Pool), ExemptWSPerIP: raw.ExemptWSPerIP}
+	return nil
+}
+
+// UARateLimitRule is one config-driven User-Agent token-bucket rate-limit rule.
+// Matchers (prefixes, exact, contains) are case-insensitive.
+type UARateLimitRule struct {
+	Name     string   `json:"name"`
+	Hosts    []string `json:"hosts,omitempty"`
+	Prefixes []string `json:"prefixes,omitempty"`
+	Exact    []string `json:"exact,omitempty"`
+	Contains []string `json:"contains,omitempty"`
+	RPS      float64  `json:"rps"`
+	Burst    int      `json:"burst"`
+}
+
 // Config is the JSON config file.
 type Config struct {
-	RPCListen      string         `json:"rpc_listen"`
-	LCDListen      string         `json:"lcd_listen"`
-	RPCBackends    []BackendEntry `json:"rpc_backends"`
-	LCDBackends    []BackendEntry `json:"lcd_backends"`
-	TrustedProxies []string       `json:"trusted_proxies"`
-	WSPerIP        int            `json:"ws_per_ip"`
-	WSMax          int            `json:"ws_max"`
-	Compute        ComputeConfig  `json:"compute"`
+	RPCListen      string                `json:"rpc_listen"`
+	LCDListen      string                `json:"lcd_listen"`
+	RPCBackends    []BackendEntry        `json:"rpc_backends"`
+	LCDBackends    []BackendEntry        `json:"lcd_backends"`
+	Pools          map[string]PoolConfig `json:"pools,omitempty"`
+	Hosts          map[string]HostConfig `json:"hosts,omitempty"`
+	TrustedProxies []string              `json:"trusted_proxies"`
+	WSPerIP        int                   `json:"ws_per_ip"`
+	WSMax          int                   `json:"ws_max"`
+	Compute        ComputeConfig         `json:"compute"`
+	ABCI           ABCIConfig            `json:"abci"`
+	UARateLimits   []UARateLimitRule     `json:"ua_rate_limits,omitempty"`
 
-	HealthIntervalMS int `json:"health_interval_ms"`
-	HealthTimeoutMS  int `json:"health_timeout_ms"`
+	HealthIntervalMS    int  `json:"health_interval_ms"`
+	HealthTimeoutMS     int  `json:"health_timeout_ms"`
+	HealthFailThreshold *int `json:"health_fail_threshold,omitempty"`
 }
 
 type parsedBackend struct {
@@ -67,12 +155,52 @@ type parsedBackend struct {
 	healthURL string
 }
 
+type parsedCompute struct {
+	perNodeMax       int
+	queueMax         int
+	queueTimeout     time.Duration
+	backendTimeout   time.Duration
+	perContractMax   int
+	perContractRPS   float64
+	perContractBurst int
+}
+
+type parsedABCI struct {
+	perNodeMax     int
+	queueMax       int
+	queueTimeout   time.Duration
+	backendTimeout time.Duration
+}
+
+type parsedPool struct {
+	name        string
+	rpcBackends []*parsedBackend
+	lcdBackends []*parsedBackend
+	compute     parsedCompute
+	abci        parsedABCI
+}
+
+type parsedUARule struct {
+	name     string
+	hosts    map[string]bool // nil/empty = all hosts
+	prefixes []string        // pre-lowercased
+	exact    []string        // pre-lowercased
+	contains []string        // pre-lowercased
+	rps      float64
+	burst    int
+}
+
 type settings struct {
 	rpcListen string
 	lcdListen string
 
 	rpcBackends []*parsedBackend
 	lcdBackends []*parsedBackend
+
+	defaultPool   *parsedPool
+	pools         map[string]*parsedPool
+	hosts         map[string]*parsedPool
+	exemptWSPerIP map[string]bool
 
 	trustedNets []*net.IPNet
 
@@ -83,9 +211,38 @@ type settings struct {
 	queueMax       int
 	queueTimeout   time.Duration
 	backendTimeout time.Duration
+	compute        parsedCompute
+	abci           parsedABCI
 
-	healthInterval time.Duration
-	healthTimeout  time.Duration
+	uaRules []parsedUARule
+
+	healthInterval      time.Duration
+	healthTimeout       time.Duration
+	healthFailThreshold int
+}
+
+func hostKey(host string) string {
+	host = strings.TrimSpace(host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func (s *settings) lookupPool(host string) *parsedPool {
+	if len(s.hosts) > 0 {
+		if p := s.hosts[hostKey(host)]; p != nil {
+			return p
+		}
+	}
+	if s.defaultPool != nil {
+		return s.defaultPool
+	}
+	return nil
+}
+
+func (s *settings) wsExempt(host string) bool {
+	return s.exemptWSPerIP[hostKey(host)]
 }
 
 func httpURL(field, raw string) (*url.URL, error) {
@@ -146,6 +303,186 @@ func parseBackends(label string, entries []BackendEntry) ([]*parsedBackend, erro
 	return out, nil
 }
 
+func parseComputeConfig(prefix string, c ComputeConfig) (parsedCompute, error) {
+	var pc parsedCompute
+	var err error
+	pc.perNodeMax = c.PerNodeMax
+	if pc.perNodeMax == 0 {
+		pc.perNodeMax = defaultPerNodeMax
+	}
+	if pc.perNodeMax < 1 || pc.perNodeMax > HardPerNodeCap {
+		return pc, fmt.Errorf("%s.per_node_max %d is outside 1..%d", prefix, pc.perNodeMax, HardPerNodeCap)
+	}
+	pc.queueMax = defaultQueueMax
+	if c.QueueMax != nil {
+		pc.queueMax = *c.QueueMax
+	}
+	if pc.queueMax < 0 || pc.queueMax > maxQueueMax {
+		return pc, fmt.Errorf("%s.queue_max %d is outside 0..%d", prefix, pc.queueMax, maxQueueMax)
+	}
+	if pc.queueTimeout, err = msField(prefix+".queue_timeout_ms", c.QueueTimeoutMS, defaultQueueTimeoutMS); err != nil {
+		return pc, err
+	}
+	if pc.backendTimeout, err = msField(prefix+".backend_timeout_ms", c.BackendTimeoutMS, defaultBackendTimeoutMS); err != nil {
+		return pc, err
+	}
+	if c.PerContractMax < 0 || c.PerContractMax > maxPerContractMax {
+		return pc, fmt.Errorf("%s.per_contract_max %d is outside 0..%d", prefix, c.PerContractMax, maxPerContractMax)
+	}
+	pc.perContractMax = c.PerContractMax
+
+	if math.IsNaN(c.PerContractRPS) || math.IsInf(c.PerContractRPS, 0) || c.PerContractRPS < 0 || c.PerContractRPS > maxRateLimitRPS {
+		return pc, fmt.Errorf("%s.per_contract_rps %v is outside 0..%.0f", prefix, c.PerContractRPS, maxRateLimitRPS)
+	}
+	pc.perContractRPS = c.PerContractRPS
+
+	if c.PerContractBurst < 0 || c.PerContractBurst > maxRateLimitBurst {
+		return pc, fmt.Errorf("%s.per_contract_burst %d is outside 0..%d", prefix, c.PerContractBurst, maxRateLimitBurst)
+	}
+	if c.PerContractBurst > 0 && c.PerContractRPS == 0 {
+		return pc, fmt.Errorf("%s.per_contract_burst requires %s.per_contract_rps > 0", prefix, prefix)
+	}
+	pc.perContractBurst = c.PerContractBurst
+	if pc.perContractRPS > 0 && pc.perContractBurst == 0 {
+		b := int(math.Ceil(pc.perContractRPS))
+		if b < 1 {
+			b = 1
+		}
+		if b > maxRateLimitBurst {
+			b = maxRateLimitBurst
+		}
+		pc.perContractBurst = b
+	}
+	return pc, nil
+}
+
+func parseABCIConfig(prefix string, c ABCIConfig, defaultBackendTimeout time.Duration) (parsedABCI, error) {
+	var pa parsedABCI
+	var err error
+	pa.perNodeMax = c.PerNodeMax
+	if pa.perNodeMax == 0 {
+		pa.perNodeMax = defaultABCIPerNodeMax
+	}
+	if pa.perNodeMax < 1 || pa.perNodeMax > HardABCIPerNodeCap {
+		return pa, fmt.Errorf("%s.per_node_max %d is outside 1..%d", prefix, pa.perNodeMax, HardABCIPerNodeCap)
+	}
+	pa.queueMax = defaultQueueMax
+	if c.QueueMax != nil {
+		pa.queueMax = *c.QueueMax
+	}
+	if pa.queueMax < 0 || pa.queueMax > maxQueueMax {
+		return pa, fmt.Errorf("%s.queue_max %d is outside 0..%d", prefix, pa.queueMax, maxQueueMax)
+	}
+	if pa.queueTimeout, err = msField(prefix+".queue_timeout_ms", c.QueueTimeoutMS, defaultQueueTimeoutMS); err != nil {
+		return pa, err
+	}
+	defTimeoutMS := int(defaultBackendTimeout / time.Millisecond)
+	if defTimeoutMS < 1 {
+		defTimeoutMS = defaultBackendTimeoutMS
+	}
+	if pa.backendTimeout, err = msField(prefix+".backend_timeout_ms", c.BackendTimeoutMS, defTimeoutMS); err != nil {
+		return pa, err
+	}
+	return pa, nil
+}
+
+func parseUARateLimits(rules []UARateLimitRule) ([]parsedUARule, error) {
+	if len(rules) > maxUARateLimitRules {
+		return nil, fmt.Errorf("ua_rate_limits: %d rules; at most %d", len(rules), maxUARateLimitRules)
+	}
+	seenNames := map[string]bool{}
+	out := make([]parsedUARule, 0, len(rules))
+	for i, r := range rules {
+		name := strings.TrimSpace(r.Name)
+		if name == "" {
+			return nil, fmt.Errorf("ua_rate_limits[%d]: name is empty", i)
+		}
+		if seenNames[name] {
+			return nil, fmt.Errorf("ua_rate_limits[%d]: duplicate rule name %q", i, name)
+		}
+		seenNames[name] = true
+
+		if math.IsNaN(r.RPS) || math.IsInf(r.RPS, 0) || r.RPS <= 0 || r.RPS > maxRateLimitRPS {
+			return nil, fmt.Errorf("ua_rate_limits[%d] %q: rps %v must be > 0 and <= %.0f", i, name, r.RPS, maxRateLimitRPS)
+		}
+		if r.Burst < 0 || r.Burst > maxRateLimitBurst {
+			return nil, fmt.Errorf("ua_rate_limits[%d] %q: burst %d is outside 0..%d", i, name, r.Burst, maxRateLimitBurst)
+		}
+		burst := r.Burst
+		if burst == 0 {
+			burst = int(math.Ceil(r.RPS))
+			if burst < 1 {
+				burst = 1
+			}
+			if burst > maxRateLimitBurst {
+				burst = maxRateLimitBurst
+			}
+		}
+
+		if len(r.Hosts) > maxUAHostsPerRule {
+			return nil, fmt.Errorf("ua_rate_limits[%d] %q: %d hosts; at most %d", i, name, len(r.Hosts), maxUAHostsPerRule)
+		}
+		var hosts map[string]bool
+		if len(r.Hosts) > 0 {
+			hosts = make(map[string]bool, len(r.Hosts))
+			for _, h := range r.Hosts {
+				hk := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+				if hk == "" || strings.ContainsAny(hk, "/: \t\r\n") {
+					return nil, fmt.Errorf("ua_rate_limits[%d] %q: invalid host %q", i, name, h)
+				}
+				hosts[hk] = true
+			}
+		}
+
+		totalPatterns := len(r.Prefixes) + len(r.Exact) + len(r.Contains)
+		if totalPatterns == 0 {
+			return nil, fmt.Errorf("ua_rate_limits[%d] %q: must specify at least one matcher in prefixes, exact, or contains", i, name)
+		}
+		if totalPatterns > maxUAPatternsPerRule {
+			return nil, fmt.Errorf("ua_rate_limits[%d] %q: %d matchers; at most %d", i, name, totalPatterns, maxUAPatternsPerRule)
+		}
+
+		normList := func(field string, in []string) ([]string, error) {
+			if len(in) == 0 {
+				return nil, nil
+			}
+			res := make([]string, 0, len(in))
+			for _, s := range in {
+				t := strings.ToLower(strings.TrimSpace(s))
+				if t == "" {
+					return nil, fmt.Errorf("ua_rate_limits[%d] %q: empty matcher in %s", i, name, field)
+				}
+				res = append(res, t)
+			}
+			return res, nil
+		}
+
+		prefixes, err := normList("prefixes", r.Prefixes)
+		if err != nil {
+			return nil, err
+		}
+		exact, err := normList("exact", r.Exact)
+		if err != nil {
+			return nil, err
+		}
+		contains, err := normList("contains", r.Contains)
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, parsedUARule{
+			name:     name,
+			hosts:    hosts,
+			prefixes: prefixes,
+			exact:    exact,
+			contains: contains,
+			rps:      r.RPS,
+			burst:    burst,
+		})
+	}
+	return out, nil
+}
+
 func parseTrustedProxies(raw []string) ([]*net.IPNet, error) {
 	var nets []*net.IPNet
 	for _, s := range raw {
@@ -185,7 +522,11 @@ func ParseConfig(data []byte) (*settings, error) {
 		return nil, errors.New("config: trailing data after the JSON object")
 	}
 
-	s := &settings{}
+	s := &settings{
+		pools:         map[string]*parsedPool{},
+		hosts:         map[string]*parsedPool{},
+		exemptWSPerIP: map[string]bool{},
+	}
 
 	s.rpcListen = c.RPCListen
 	if s.rpcListen == "" {
@@ -225,24 +566,22 @@ func ParseConfig(data []byte) (*settings, error) {
 		return nil, fmt.Errorf("ws_per_ip %d / ws_max %d out of range", s.wsPerIP, s.wsMax)
 	}
 
-	s.perNodeMax = c.Compute.PerNodeMax
-	if s.perNodeMax == 0 {
-		s.perNodeMax = defaultPerNodeMax
-	}
-	if s.perNodeMax < 1 || s.perNodeMax > HardPerNodeCap {
-		return nil, fmt.Errorf("compute.per_node_max %d is outside 1..%d", s.perNodeMax, HardPerNodeCap)
-	}
-	s.queueMax = defaultQueueMax
-	if c.Compute.QueueMax != nil {
-		s.queueMax = *c.Compute.QueueMax
-	}
-	if s.queueMax < 0 || s.queueMax > maxQueueMax {
-		return nil, fmt.Errorf("compute.queue_max %d is outside 0..%d", s.queueMax, maxQueueMax)
-	}
-	if s.queueTimeout, err = msField("compute.queue_timeout_ms", c.Compute.QueueTimeoutMS, defaultQueueTimeoutMS); err != nil {
+	s.compute, err = parseComputeConfig("compute", c.Compute)
+	if err != nil {
 		return nil, err
 	}
-	if s.backendTimeout, err = msField("compute.backend_timeout_ms", c.Compute.BackendTimeoutMS, defaultBackendTimeoutMS); err != nil {
+	s.perNodeMax = s.compute.perNodeMax
+	s.queueMax = s.compute.queueMax
+	s.queueTimeout = s.compute.queueTimeout
+	s.backendTimeout = s.compute.backendTimeout
+
+	s.abci, err = parseABCIConfig("abci", c.ABCI, s.backendTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	s.uaRules, err = parseUARateLimits(c.UARateLimits)
+	if err != nil {
 		return nil, err
 	}
 
@@ -251,6 +590,127 @@ func ParseConfig(data []byte) (*settings, error) {
 	}
 	if s.healthTimeout, err = msField("health_timeout_ms", c.HealthTimeoutMS, defaultHealthTimeoutMS); err != nil {
 		return nil, err
+	}
+	s.healthFailThreshold = defaultHealthFailThreshold
+	if c.HealthFailThreshold != nil {
+		s.healthFailThreshold = *c.HealthFailThreshold
+	}
+	if s.healthFailThreshold < minHealthFailThreshold || s.healthFailThreshold > maxHealthFailThreshold {
+		return nil, fmt.Errorf("health_fail_threshold %d is outside %d..%d",
+			s.healthFailThreshold, minHealthFailThreshold, maxHealthFailThreshold)
+	}
+
+	if len(c.Pools) > maxPools {
+		return nil, fmt.Errorf("too many pools (%d, max %d)", len(c.Pools), maxPools)
+	}
+	if len(c.Hosts) > maxHosts {
+		return nil, fmt.Errorf("too many hosts (%d, max %d)", len(c.Hosts), maxHosts)
+	}
+
+	totalBackends := len(s.rpcBackends) + len(s.lcdBackends)
+	hasTopLevelBackends := totalBackends > 0
+	seenRPCURLs := map[string]string{}
+	seenLCDURLs := map[string]string{}
+	for _, b := range s.rpcBackends {
+		seenRPCURLs[b.url.String()] = "default"
+	}
+	for _, b := range s.lcdBackends {
+		seenLCDURLs[b.url.String()] = "default"
+	}
+	if hasTopLevelBackends || len(c.Pools) == 0 {
+		s.defaultPool = &parsedPool{
+			name:        "",
+			rpcBackends: s.rpcBackends,
+			lcdBackends: s.lcdBackends,
+			compute:     s.compute,
+			abci:        s.abci,
+		}
+	}
+
+	for name, pc := range c.Pools {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || trimmed != name {
+			return nil, fmt.Errorf("invalid pool name %q", name)
+		}
+		if trimmed == "default" && hasTopLevelBackends {
+			return nil, errors.New(`pool name "default" conflicts with top-level rpc_backends/lcd_backends`)
+		}
+		rpcB, err := parseBackends(fmt.Sprintf("pools.%s.rpc_backends", name), pc.RPCBackends)
+		if err != nil {
+			return nil, err
+		}
+		lcdB, err := parseBackends(fmt.Sprintf("pools.%s.lcd_backends", name), pc.LCDBackends)
+		if err != nil {
+			return nil, err
+		}
+		if len(rpcB) == 0 && len(lcdB) == 0 {
+			return nil, fmt.Errorf("pool %q has no rpc_backends or lcd_backends", name)
+		}
+		for _, b := range rpcB {
+			k := b.url.String()
+			if prev, dup := seenRPCURLs[k]; dup {
+				return nil, fmt.Errorf("pool %q rpc_backends: url %s already used in pool %q", name, k, prev)
+			}
+			seenRPCURLs[k] = name
+		}
+		for _, b := range lcdB {
+			k := b.url.String()
+			if prev, dup := seenLCDURLs[k]; dup {
+				return nil, fmt.Errorf("pool %q lcd_backends: url %s already used in pool %q", name, k, prev)
+			}
+			seenLCDURLs[k] = name
+		}
+		totalBackends += len(rpcB) + len(lcdB)
+		if totalBackends > maxBackends {
+			return nil, fmt.Errorf("too many backends total (%d, max %d)", totalBackends, maxBackends)
+		}
+		comp := s.compute
+		if pc.Compute != nil {
+			comp, err = parseComputeConfig(fmt.Sprintf("pools.%s.compute", name), *pc.Compute)
+			if err != nil {
+				return nil, err
+			}
+		}
+		abci := s.abci
+		if pc.ABCI != nil {
+			abci, err = parseABCIConfig(fmt.Sprintf("pools.%s.abci", name), *pc.ABCI, comp.backendTimeout)
+			if err != nil {
+				return nil, err
+			}
+		}
+		s.pools[name] = &parsedPool{
+			name:        name,
+			rpcBackends: rpcB,
+			lcdBackends: lcdB,
+			compute:     comp,
+			abci:        abci,
+		}
+	}
+
+	for host, hc := range c.Hosts {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if h == "" || strings.ContainsAny(h, "/: \t\r\n") {
+			return nil, fmt.Errorf("bad host %q in hosts map", host)
+		}
+		if _, exists := s.hosts[h]; exists {
+			return nil, fmt.Errorf("duplicate host %q in hosts map", host)
+		}
+		var p *parsedPool
+		if hc.Pool == "" || (hc.Pool == "default" && s.pools["default"] == nil) {
+			if s.defaultPool == nil {
+				return nil, fmt.Errorf("host %q has empty pool and no default backends are configured", host)
+			}
+			p = s.defaultPool
+		} else {
+			p = s.pools[hc.Pool]
+			if p == nil {
+				return nil, fmt.Errorf("host %q maps to unknown pool %q", host, hc.Pool)
+			}
+		}
+		s.hosts[h] = p
+		if hc.ExemptWSPerIP {
+			s.exemptWSPerIP[h] = true
+		}
 	}
 
 	if err := CheckLoopbackListen(s.rpcListen); err != nil {

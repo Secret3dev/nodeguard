@@ -26,6 +26,7 @@ const (
 	lcdPageLimitMax   = 500
 	txsPageLimitMax   = 100
 	boundedPageMax    = 10000
+	maxJSONRPCBatch   = 64
 	txsPath           = "/cosmos/tx/v1beta1/txs"
 	lcdABCIQueryPath  = "/cosmos/base/tendermint/v1beta1/abci_query"
 	grpcWebABCIQuery  = "/cosmos.base.tendermint.v1beta1.service/abciquery"
@@ -317,9 +318,133 @@ func checkRPCRequest(req rpcRequest) Reason {
 }
 
 type RPCVerdict struct {
-	Reason Reason
-	IDs    []json.RawMessage
-	Batch  bool
+	Reason             Reason
+	IDs                []json.RawMessage
+	Batch              bool
+	HasABCIQuery       bool
+	HasComputeABCI     bool
+	ComputeContracts   []string
+	InvalidComputeData bool
+}
+
+func abciDataParams(params json.RawMessage) ([]string, bool) {
+	params = bytes.TrimSpace(params)
+	if len(params) == 0 || bytes.Equal(params, []byte("null")) {
+		return nil, true
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(params, &m) == nil {
+		var vals []string
+		for k, raw := range m {
+			if strings.EqualFold(strings.TrimSpace(k), "data") {
+				s, ok := stringArg(raw)
+				if !ok {
+					return nil, false
+				}
+				if s != "" {
+					vals = append(vals, s)
+				}
+			}
+		}
+		return vals, true
+	}
+	var a []json.RawMessage
+	if json.Unmarshal(params, &a) == nil {
+		if len(a) < 2 {
+			return nil, true
+		}
+		s, ok := stringArg(a[1])
+		if !ok {
+			return nil, false
+		}
+		if s == "" {
+			return nil, true
+		}
+		return []string{s}, true
+	}
+	return nil, false
+}
+
+func rawObjectHasABCIMethod(raw json.RawMessage) bool {
+	if !bytes.Contains(bytes.ToLower(raw), []byte("abci_query")) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "method") {
+			var m string
+			if json.Unmarshal(val, &m) == nil && strings.EqualFold(strings.TrimSpace(m), "abci_query") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
+	args, ok := paramsArgs("abci_query", req.Params)
+	if !ok {
+		return
+	}
+	isCompute := false
+	for _, p := range args["path"] {
+		if isABCIComputePath(p) {
+			isCompute = true
+			break
+		}
+	}
+	if !isCompute {
+		return
+	}
+	v.HasComputeABCI = true
+	dataVals, ok := abciDataParams(req.Params)
+	if !ok {
+		v.InvalidComputeData = true
+		if v.Reason == allow {
+			v.Reason = reasonParse
+		}
+		return
+	}
+	for _, rawData := range dataVals {
+		b, ok := decodeABCIData(rawData, true)
+		if !ok {
+			v.InvalidComputeData = true
+			if v.Reason == allow {
+				v.Reason = reasonParse
+			}
+			return
+		}
+		c, ok := extractContractFromProtobuf(b)
+		if !ok {
+			v.InvalidComputeData = true
+			if v.Reason == allow {
+				v.Reason = reasonParse
+			}
+			return
+		}
+		if c != "" {
+			v.ComputeContracts = append(v.ComputeContracts, c)
+		}
+	}
 }
 
 func CheckJSONRPC(body []byte) RPCVerdict {
@@ -330,6 +455,7 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 	var v RPCVerdict
 	dec := json.NewDecoder(bytes.NewReader(body))
 	first := true
+	totalReqs := 0
 	for {
 		var raw json.RawMessage
 		err := dec.Decode(&raw)
@@ -341,11 +467,21 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 			return v
 		}
 		raw = bytes.TrimSpace(raw)
-		var reqs []rpcRequest
+		type parsedReq struct {
+			req rpcRequest
+			raw json.RawMessage
+		}
+		var reqs []parsedReq
 		if len(raw) > 0 && raw[0] == '[' {
 			var elems []json.RawMessage
 			if json.Unmarshal(raw, &elems) != nil {
 				v.Reason = reasonParse
+				return v
+			}
+			if len(elems) > maxJSONRPCBatch || totalReqs+len(elems) > maxJSONRPCBatch {
+				v.Reason = reasonParse
+				v.Batch = false
+				v.IDs = nil
 				return v
 			}
 			if first {
@@ -357,21 +493,33 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 					v.Reason = reasonParse
 					return v
 				}
-				reqs = append(reqs, r)
+				reqs = append(reqs, parsedReq{req: r, raw: e})
 			}
 		} else {
+			if totalReqs+1 > maxJSONRPCBatch {
+				v.Reason = reasonParse
+				v.Batch = false
+				v.IDs = nil
+				return v
+			}
 			var r rpcRequest
 			if json.Unmarshal(raw, &r) != nil {
 				v.Reason = reasonParse
 				return v
 			}
-			reqs = append(reqs, r)
+			reqs = append(reqs, parsedReq{req: r, raw: raw})
 		}
+		totalReqs += len(reqs)
 		first = false
-		for _, r := range reqs {
+		for _, item := range reqs {
+			r := item.req
 			v.IDs = append(v.IDs, r.ID)
 			if why := checkRPCRequest(r); why != allow && v.Reason == allow {
 				v.Reason = why
+			}
+			if strings.ToLower(strings.TrimSpace(r.Method)) == "abci_query" || rawObjectHasABCIMethod(item.raw) {
+				v.HasABCIQuery = true
+				inspectJSONRPCABCI(r, &v)
 			}
 		}
 	}
@@ -707,6 +855,7 @@ func CheckRPC(withBody bool, method, uri, contentType string, body []byte) (Reas
 		form = bodyForm(method, contentType, body)
 	}
 	uriWhy := CheckRPCURI(method, u, form)
+	var jsonVerdict *RPCVerdict
 	if withBody && len(body) > 0 {
 		trimBody := bytes.TrimSpace(body)
 		isJSON := len(trimBody) > 0 && (trimBody[0] == '{' || trimBody[0] == '[')
@@ -718,12 +867,152 @@ func CheckRPC(withBody bool, method, uri, contentType string, body []byte) (Reas
 			if v.Reason != allow {
 				return v.Reason, &v
 			}
+			if v.HasABCIQuery {
+				jsonVerdict = &v
+			}
 		}
 	}
 	if uriWhy != allow {
 		return uriWhy, nil
 	}
-	return allow, nil
+	return allow, jsonVerdict
+}
+
+// inspectRPCABCI determines whether an RPC HTTP request invokes abci_query
+// (via URI /abci_query or JSON-RPC single/batch body), whether it targets a
+// compute query path, any extracted contract addresses, and whether compute
+// protobuf data was malformed.
+func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isCompute, invalid bool, contracts []string) {
+	if v != nil && v.HasABCIQuery {
+		isABCI = true
+		if v.HasComputeABCI {
+			isCompute = true
+			invalid = v.InvalidComputeData
+			contracts = append(contracts, v.ComputeContracts...)
+		}
+	}
+	rawPath := r.URL.Path
+	if r.URL.RawPath != "" {
+		rawPath = r.URL.RawPath
+	}
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	if clean != "/abci_query" {
+		return isABCI, isCompute, invalid, contracts
+	}
+	isABCI = true
+	query, _ := url.ParseQuery(r.URL.RawQuery)
+	form := bodyForm(r.Method, r.Header.Get("Content-Type"), body)
+	pathRaws := append(valuesFold(query, "path"), valuesFold(form, "path")...)
+	uriCompute := false
+	for _, raw := range pathRaws {
+		for _, cand := range uriArgCandidates(raw) {
+			if isABCIComputePath(cand) {
+				uriCompute = true
+				break
+			}
+		}
+		if uriCompute {
+			break
+		}
+	}
+	if !uriCompute {
+		return isABCI, isCompute, invalid, contracts
+	}
+	isCompute = true
+	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
+	for _, raw := range dataRaws {
+		b, ok := decodeABCIData(raw, true)
+		if !ok {
+			return true, true, true, nil
+		}
+		c, ok := extractContractFromProtobuf(b)
+		if !ok {
+			return true, true, true, nil
+		}
+		if c != "" {
+			contracts = append(contracts, c)
+		}
+	}
+	return isABCI, isCompute, invalid, contracts
+}
+
+// inspectLCDABCI determines whether an LCD request targets REST abci_query or
+// gRPC-Web ABCIQuery, whether the inner path targets a compute query, and any
+// contract address extracted from its data payload.
+func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI, isCompute, invalid bool, contract string) {
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	switch clean {
+	case lcdABCIQueryPath:
+		query, _ := url.ParseQuery(rawQuery)
+		for _, p := range valuesFold(query, "path") {
+			if isABCIComputePath(p) {
+				isCompute = true
+				break
+			}
+		}
+		if !isCompute {
+			return true, false, false, ""
+		}
+		for _, d := range valuesFold(query, "data") {
+			b, ok := decodeABCIData(d, false)
+			if !ok {
+				return true, true, true, ""
+			}
+			c, ok := extractContractFromProtobuf(b)
+			if !ok {
+				return true, true, true, ""
+			}
+			if c != "" {
+				contract = c
+			}
+		}
+		return true, true, false, contract
+	case grpcWebABCIQuery:
+		msgs, why := grpcWebMessages(contentType, body)
+		if why != allow {
+			return true, false, true, ""
+		}
+		for _, m := range msgs {
+			fields, ok := pbFields(m)
+			if !ok {
+				return true, false, true, ""
+			}
+			var lastPath string
+			var lastData []byte
+			for _, f := range fields {
+				if f.num == 2 && f.wire == 2 {
+					lastPath = string(f.bytes)
+				}
+				if f.num == 1 && f.wire == 2 {
+					lastData = f.bytes
+				}
+			}
+			if isABCIComputePath(lastPath) {
+				isCompute = true
+				c, ok := extractContractFromProtobuf(lastData)
+				if !ok {
+					return true, true, true, ""
+				}
+				if c != "" {
+					contract = c
+				}
+			}
+		}
+		return true, isCompute, false, contract
+	}
+	return false, false, false, ""
+}
+
+func isFormContentType(ct string) bool {
+	if strings.TrimSpace(ct) == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	mt = strings.ToLower(mt)
+	return mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/form-data")
 }
 
 // CheckLCD runs the full LCD policy check for one request.
@@ -733,6 +1022,11 @@ func CheckLCD(withBody bool, method, uri, contentType string, body []byte) Reaso
 	}
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "" || u.Host != "" {
+		return reasonParse
+	}
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(u.Path)))
+	writes := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch
+	if writes && (isFormContentType(contentType) || clean == lcdABCIQueryPath) {
 		return reasonParse
 	}
 	if why := CheckLCDURI(method, u, withBody); why != allow {

@@ -5,17 +5,22 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,8 +28,10 @@ import (
 )
 
 const (
-	wsGUID            = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxWSMessage      = 1 << 20
+	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsNoncePrefix       = "__ng_abci_"
+	maxExpiredWSNonces  = 16
+	maxWSMessage        = 1 << 20
 	defaultPingInterval = 45 * time.Second
 	opContinue        = 0x0
 	opText            = 0x1
@@ -92,6 +99,28 @@ func readFrameHeader(r io.Reader) (wsFrame, error) {
 }
 
 func isControl(op byte) bool { return op&0x8 != 0 }
+
+func encodeFrameHeader(fin bool, op byte, length uint64) []byte {
+	var out [10]byte
+	b0 := op
+	if fin {
+		b0 |= 0x80
+	}
+	out[0] = b0
+	switch {
+	case length < 126:
+		out[1] = byte(length)
+		return append([]byte(nil), out[:2]...)
+	case length <= 0xFFFF:
+		out[1] = 126
+		binary.BigEndian.PutUint16(out[2:4], uint16(length))
+		return append([]byte(nil), out[:4]...)
+	default:
+		out[1] = 127
+		binary.BigEndian.PutUint64(out[2:10], length)
+		return append([]byte(nil), out[:10]...)
+	}
+}
 
 func encodeFrame(op byte, payload []byte, masked bool) []byte {
 	out := make([]byte, 0, len(payload)+14)
@@ -188,7 +217,8 @@ func (s *wsSlots) count() (int, int) {
 
 func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	cfg := g.config()
-	if len(cfg.rpcBackends) == 0 {
+	p, ps := g.resolvePool(r.Host)
+	if p == nil || ps == nil || len(p.rpcBackends) == 0 {
 		http.Error(w, "no backend pool", http.StatusBadGateway)
 		return
 	}
@@ -204,7 +234,11 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := g.clientIP(r)
-	if !g.ws.acquire(ip, cfg.wsPerIP, cfg.wsMax) {
+	perIP := cfg.wsPerIP
+	if cfg.wsExempt(r.Host) {
+		perIP = cfg.wsMax
+	}
+	if !g.ws.acquire(ip, perIP, cfg.wsMax) {
 		g.wsRefused.Add(1)
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "too many websocket connections", http.StatusTooManyRequests)
@@ -212,7 +246,7 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer g.ws.release(ip)
 
-	up, upBR, resp, err := g.dialWebSocket(r, key)
+	up, upBR, resp, backendKey, err := g.dialWebSocket(r, p, key)
 	if err != nil {
 		g.logf("websocket dial: %v", err)
 		http.Error(w, "backend error", http.StatusBadGateway)
@@ -267,6 +301,8 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	s := &wsSession{
 		g:            g,
+		ps:           ps,
+		backendKey:   backendKey,
 		client:       conn,
 		clientR:      brw.Reader,
 		up:           up,
@@ -291,8 +327,8 @@ func backendHostPort(b *url.URL) string {
 	}
 }
 
-func (g *Guard) dialWebSocket(r *http.Request, key string) (net.Conn, *bufio.Reader, *http.Response, error) {
-	backends := g.pickRPCBackends(3)
+func (g *Guard) dialWebSocket(r *http.Request, p *parsedPool, key string) (net.Conn, *bufio.Reader, *http.Response, string, error) {
+	backends := g.pickRPCBackends(p, 3)
 	var lastErr error = errors.New("no healthy backend")
 	for _, b := range backends {
 		addr := backendHostPort(b)
@@ -306,6 +342,9 @@ func (g *Guard) dialWebSocket(r *http.Request, key string) (net.Conn, *bufio.Rea
 		}
 		if err != nil {
 			lastErr = err
+			if isDialError(err) {
+				g.markRPCDialFailed(b.String())
+			}
 			continue
 		}
 		_ = conn.SetDeadline(time.Now().Add(g.handshakeTimeout))
@@ -340,15 +379,32 @@ func (g *Guard) dialWebSocket(r *http.Request, key string) (net.Conn, *bufio.Rea
 			lastErr = err
 			continue
 		}
-		return conn, br, resp, nil
+		return conn, br, resp, b.String(), nil
 	}
-	return nil, nil, nil, lastErr
+	return nil, nil, nil, "", lastErr
 }
 
 // ---- the session ----------------------------------------------------------
 
+type wsABCIWireReq struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      string          `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type wsPendingABCI struct {
+	release     func()
+	timer       *time.Timer
+	nonce       string
+	quotedNonce []byte
+	origID      json.RawMessage
+}
+
 type wsSession struct {
 	g            *Guard
+	ps           *poolState
+	backendKey   string
 	client       net.Conn
 	clientR      *bufio.Reader
 	up           net.Conn
@@ -356,12 +412,16 @@ type wsSession struct {
 	idle         time.Duration
 	pingInterval time.Duration
 
-	clientMu     clientWriteLock
-	upMu         sync.Mutex
-	stop         chan struct{}
-	closeOnce    sync.Once
-	fragmentWait func()
-	lastActivity atomic.Int64
+	clientMu      clientWriteLock
+	upMu          sync.Mutex
+	abciMu        sync.Mutex
+	abciActive    *wsPendingABCI
+	expiredNonces map[string]json.RawMessage
+	expiredOrder  []string
+	stop          chan struct{}
+	closeOnce     sync.Once
+	fragmentWait  func()
+	lastActivity  atomic.Int64
 }
 
 type clientWriteLock struct {
@@ -422,6 +482,268 @@ func isTimeoutErr(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+func newWSNonce() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return wsNoncePrefix + hex.EncodeToString(b[:]), nil
+}
+
+func isValidWSABCIID(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return false
+	}
+	if b[0] == '"' {
+		var s string
+		if json.Unmarshal(b, &s) != nil {
+			return false
+		}
+		return !strings.HasPrefix(s, wsNoncePrefix)
+	}
+	if b[0] == '-' || (b[0] >= '0' && b[0] <= '9') {
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err != nil || dec.More() {
+			return false
+		}
+		_, err := strconv.ParseFloat(string(n), 64)
+		return err == nil
+	}
+	return false
+}
+
+func hasReservedWSNonceID(ids []json.RawMessage) bool {
+	for _, raw := range ids {
+		b := bytes.TrimSpace(raw)
+		if len(b) > 0 && b[0] == '"' {
+			var s string
+			if json.Unmarshal(b, &s) == nil && strings.HasPrefix(s, wsNoncePrefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parseCanonicalWSABCI parses a single JSON-RPC abci_query object, rejecting
+// duplicate case-insensitive top-level keys, unknown top-level keys, and any
+// ID that is not a JSON string or number (or uses the reserved nonce prefix).
+func parseCanonicalWSABCI(msg []byte) (origID json.RawMessage, jsonrpcVer string, params json.RawMessage, ok bool) {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(msg)))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, "", nil, false
+	}
+	if d, isDelim := tok.(json.Delim); !isDelim || d != '{' {
+		return nil, "", nil, false
+	}
+	seen := map[string]bool{}
+	jsonrpcVer = "2.0"
+	hasMethod := false
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, "", nil, false
+		}
+		key, isStr := kt.(string)
+		if !isStr {
+			return nil, "", nil, false
+		}
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if seen[lk] {
+			return nil, "", nil, false
+		}
+		seen[lk] = true
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, "", nil, false
+		}
+		switch lk {
+		case "jsonrpc":
+			var ver string
+			if json.Unmarshal(val, &ver) != nil {
+				return nil, "", nil, false
+			}
+			jsonrpcVer = ver
+		case "id":
+			if !isValidWSABCIID(val) {
+				return nil, "", nil, false
+			}
+			origID = append(json.RawMessage(nil), bytes.TrimSpace(val)...)
+		case "method":
+			var m string
+			if json.Unmarshal(val, &m) != nil || strings.ToLower(strings.TrimSpace(m)) != "abci_query" {
+				return nil, "", nil, false
+			}
+			hasMethod = true
+		case "params":
+			params = append(json.RawMessage(nil), bytes.TrimSpace(val)...)
+		default:
+			return nil, "", nil, false
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, "", nil, false
+	}
+	if d, isDelim := endTok.(json.Delim); !isDelim || d != '}' || dec.More() {
+		return nil, "", nil, false
+	}
+	if !hasMethod || len(origID) == 0 {
+		return nil, "", nil, false
+	}
+	return origID, jsonrpcVer, params, true
+}
+
+func (s *wsSession) getPendingABCI() *wsPendingABCI {
+	s.abciMu.Lock()
+	p := s.abciActive
+	s.abciMu.Unlock()
+	return p
+}
+
+func (s *wsSession) hasPendingABCI() bool {
+	return s.getPendingABCI() != nil
+}
+
+func (s *wsSession) hasPendingOrExpired() bool {
+	s.abciMu.Lock()
+	ok := s.abciActive != nil || len(s.expiredNonces) > 0
+	s.abciMu.Unlock()
+	return ok
+}
+
+func (s *wsSession) recordExpiredLocked(nonce string, origID json.RawMessage) {
+	if s.expiredNonces == nil {
+		s.expiredNonces = make(map[string]json.RawMessage, maxExpiredWSNonces)
+	}
+	if _, exists := s.expiredNonces[nonce]; !exists {
+		if len(s.expiredOrder) >= maxExpiredWSNonces {
+			oldest := s.expiredOrder[0]
+			s.expiredOrder = s.expiredOrder[1:]
+			delete(s.expiredNonces, oldest)
+		}
+		s.expiredOrder = append(s.expiredOrder, nonce)
+	}
+	s.expiredNonces[nonce] = append(json.RawMessage(nil), origID...)
+}
+
+func (s *wsSession) popExpiredNonce(nonce string) (json.RawMessage, bool) {
+	s.abciMu.Lock()
+	defer s.abciMu.Unlock()
+	origID, ok := s.expiredNonces[nonce]
+	if !ok {
+		return nil, false
+	}
+	delete(s.expiredNonces, nonce)
+	for i, k := range s.expiredOrder {
+		if k == nonce {
+			s.expiredOrder = append(s.expiredOrder[:i], s.expiredOrder[i+1:]...)
+			break
+		}
+	}
+	return origID, true
+}
+
+func (s *wsSession) expirePendingABCI(target *wsPendingABCI) {
+	s.abciMu.Lock()
+	p := s.abciActive
+	if p == nil || p != target {
+		s.abciMu.Unlock()
+		return
+	}
+	s.abciActive = nil
+	s.recordExpiredLocked(p.nonce, p.origID)
+	s.abciMu.Unlock()
+	if p.release != nil {
+		p.release()
+	}
+}
+
+func (s *wsSession) releasePendingABCI(target *wsPendingABCI) {
+	s.abciMu.Lock()
+	p := s.abciActive
+	if p == nil || (target != nil && p != target) {
+		s.abciMu.Unlock()
+		return
+	}
+	s.abciActive = nil
+	s.abciMu.Unlock()
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+	if p.release != nil {
+		p.release()
+	}
+}
+
+// matchOversizedPrefixNonce checks if the prefix of an oversized reply contains
+// an active or recently-expired guard nonce as a quoted JSON string.
+func (s *wsSession) matchOversizedPrefixNonce(head []byte) (active *wsPendingABCI, quotedNonce []byte, origID json.RawMessage, matched bool) {
+	s.abciMu.Lock()
+	defer s.abciMu.Unlock()
+	if p := s.abciActive; p != nil && bytes.Contains(head, p.quotedNonce) {
+		return p, p.quotedNonce, p.origID, true
+	}
+	for nonce, id := range s.expiredNonces {
+		qn := []byte(strconv.Quote(nonce))
+		if bytes.Contains(head, qn) {
+			delete(s.expiredNonces, nonce)
+			for i, k := range s.expiredOrder {
+				if k == nonce {
+					s.expiredOrder = append(s.expiredOrder[:i], s.expiredOrder[i+1:]...)
+					break
+				}
+			}
+			return nil, qn, id, true
+		}
+	}
+	return nil, nil, nil, false
+}
+
+// processNodeReply inspects a buffered server reply when an abci_query is in
+// flight or recently timed out. It releases the active gate slot ONLY on an
+// exact top-level match of the guard-generated nonce ID, restoring the client's
+// original ID. Late replies for expired nonces also have their original ID
+// restored without leaking the internal nonce.
+func (s *wsSession) processNodeReply(payload []byte) []byte {
+	b := bytes.TrimSpace(payload)
+	if len(b) == 0 || b[0] != '{' {
+		return payload
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(b, &obj) != nil {
+		return payload
+	}
+	rawID, hasID := obj["id"]
+	if !hasID {
+		return payload
+	}
+	var idStr string
+	if json.Unmarshal(bytes.TrimSpace(rawID), &idStr) != nil || !strings.HasPrefix(idStr, wsNoncePrefix) {
+		return payload
+	}
+	if p := s.getPendingABCI(); p != nil && idStr == p.nonce {
+		obj["id"] = p.origID
+		out, err := json.Marshal(obj)
+		s.releasePendingABCI(p)
+		if err == nil {
+			return out
+		}
+		return payload
+	}
+	if origID, ok := s.popExpiredNonce(idStr); ok {
+		obj["id"] = origID
+		if out, err := json.Marshal(obj); err == nil {
+			return out
+		}
+	}
+	return payload
+}
+
 func (s *wsSession) run() {
 	done := make(chan struct{})
 	pingDone := make(chan struct{})
@@ -438,6 +760,7 @@ func (s *wsSession) run() {
 	s.closeBoth()
 	<-done
 	<-pingDone
+	s.releasePendingABCI(nil)
 }
 
 func (s *wsSession) pingLoop() {
@@ -464,6 +787,10 @@ func (s *wsSession) pingLoop() {
 func (s *wsSession) nodeToClient() {
 	held := false
 	inFragment := false
+	buffering := false
+	var replyOp byte
+	var replyBuf bytes.Buffer
+	var oversizedPending *wsPendingABCI
 	defer func() {
 		if held {
 			s.clientMu.Unlock()
@@ -486,6 +813,155 @@ func (s *wsSession) nodeToClient() {
 		if f.masked || f.rsv != 0 {
 			return
 		}
+
+		// When an abci_query is pending, buffer data messages up to maxWSMessage
+		// so we can restore the client's original JSON-RPC ID and release the
+		// slot on exact nonce match. Control frames still pass through cleanly.
+		if isControl(f.opcode) {
+			if !held {
+				s.clientMu.Lock()
+				held = true
+			}
+			_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			_, err = s.client.Write(f.header)
+			if err == nil {
+				_, err = io.CopyN(s.client, s.upR, int64(f.length))
+			}
+			if err != nil {
+				return
+			}
+			if !inFragment {
+				s.clientMu.Unlock()
+				held = false
+			}
+			continue
+		}
+
+		// Start of a new data message.
+		if !inFragment && !buffering {
+			if s.hasPendingOrExpired() {
+				if f.length <= maxWSMessage {
+					replyBuf.Reset()
+					replyOp = f.opcode
+					buffering = true
+					if _, err = io.CopyN(&replyBuf, s.upR, int64(f.length)); err != nil {
+						return
+					}
+					if !f.fin {
+						continue
+					}
+					buffering = false
+					out := s.processNodeReply(replyBuf.Bytes())
+					replyBuf.Reset()
+					if err = s.writeClient(encodeFrame(replyOp, out, false)); err != nil {
+						return
+					}
+					continue
+				}
+				// Oversized (> maxWSMessage) single or initial frame while an
+				// abci_query is pending or expired: inspect prefix and restore
+				// original ID / release active slot ONLY on exact nonce match.
+				headLen := uint64(4096)
+				if f.length < headLen {
+					headLen = f.length
+				}
+				head := make([]byte, headLen)
+				if _, err = io.ReadFull(s.upR, head); err != nil {
+					return
+				}
+				hdr := f.header
+				if matchedActive, qn, origID, ok := s.matchOversizedPrefixNonce(head); ok {
+					head = bytes.Replace(head, qn, origID, 1)
+					newLen := uint64(int64(f.length) - int64(len(qn)) + int64(len(origID)))
+					hdr = encodeFrameHeader(f.fin, f.opcode, newLen)
+					oversizedPending = matchedActive
+				}
+				if !held {
+					s.clientMu.Lock()
+					held = true
+				}
+				_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
+				if _, err = s.client.Write(hdr); err == nil {
+					_, err = s.client.Write(head)
+				}
+				if err == nil {
+					_, err = io.CopyN(s.client, s.upR, int64(f.length-headLen))
+				}
+				if err != nil {
+					return
+				}
+				if !f.fin {
+					inFragment = true
+					continue
+				}
+				s.clientMu.Unlock()
+				held = false
+				if oversizedPending != nil {
+					s.releasePendingABCI(oversizedPending)
+					oversizedPending = nil
+				}
+				continue
+			}
+		}
+
+		// Continuation frame for a message currently being buffered.
+		if buffering {
+			if uint64(replyBuf.Len())+f.length <= maxWSMessage {
+				if _, err = io.CopyN(&replyBuf, s.upR, int64(f.length)); err != nil {
+					return
+				}
+				if !f.fin {
+					continue
+				}
+				buffering = false
+				out := s.processNodeReply(replyBuf.Bytes())
+				replyBuf.Reset()
+				if err = s.writeClient(encodeFrame(replyOp, out, false)); err != nil {
+					return
+				}
+				continue
+			}
+			// Fragmented message crossed maxWSMessage: flush buffered prefix
+			// (restoring nonce and scheduling release ONLY on exact nonce match).
+			prefix := replyBuf.Bytes()
+			if matchedActive, qn, origID, ok := s.matchOversizedPrefixNonce(prefix); ok {
+				prefix = bytes.Replace(prefix, qn, origID, 1)
+				oversizedPending = matchedActive
+			}
+			buffering = false
+			if !held {
+				s.clientMu.Lock()
+				held = true
+			}
+			_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if _, err = s.client.Write(encodeFrameHeader(false, replyOp, uint64(len(prefix)))); err == nil {
+				_, err = s.client.Write(prefix)
+			}
+			replyBuf.Reset()
+			if err == nil {
+				_, err = s.client.Write(f.header)
+			}
+			if err == nil {
+				_, err = io.CopyN(s.client, s.upR, int64(f.length))
+			}
+			if err != nil {
+				return
+			}
+			if !f.fin {
+				inFragment = true
+				continue
+			}
+			inFragment = false
+			s.clientMu.Unlock()
+			held = false
+			if oversizedPending != nil {
+				s.releasePendingABCI(oversizedPending)
+				oversizedPending = nil
+			}
+			continue
+		}
+
+		// Fast path: no pending abci_query (or streaming remainder of oversized message).
 		if !held {
 			s.clientMu.Lock()
 			held = true
@@ -498,19 +974,20 @@ func (s *wsSession) nodeToClient() {
 		if err != nil {
 			return
 		}
-		if !isControl(f.opcode) && !f.fin {
+		if !f.fin {
 			inFragment = true
 			if s.fragmentWait != nil {
 				s.fragmentWait()
 			}
 			continue
 		}
-		if isControl(f.opcode) && inFragment {
-			continue
-		}
 		inFragment = false
 		s.clientMu.Unlock()
 		held = false
+		if oversizedPending != nil {
+			s.releasePendingABCI(oversizedPending)
+			oversizedPending = nil
+		}
 	}
 }
 
@@ -620,6 +1097,9 @@ func (s *wsSession) clientToNode() {
 		if v.Reason == allow && len(msg) == 0 {
 			v.Reason = reasonParse
 		}
+		if v.Reason == allow && hasReservedWSNonceID(v.IDs) {
+			v.Reason = reasonParse
+		}
 		if v.Reason != allow {
 			s.g.wsBlocked.Add(1)
 			s.g.countBlock(v.Reason, "websocket")
@@ -629,7 +1109,129 @@ func (s *wsSession) clientToNode() {
 			msg = nil
 			continue
 		}
-		if err := s.writeNode(encodeFrame(msgOp, msg, true)); err != nil {
+		var pending *wsPendingABCI
+		forwardMsg := msg
+		if v.HasABCIQuery && s.ps != nil && s.backendKey != "" {
+			if v.Batch || len(v.IDs) != 1 {
+				v.Reason = reasonParse
+				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
+					return
+				}
+				msg = nil
+				continue
+			}
+			origID, jsonrpcVer, params, ok := parseCanonicalWSABCI(msg)
+			if !ok {
+				v.Reason = reasonParse
+				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
+					return
+				}
+				msg = nil
+				continue
+			}
+			if s.hasPendingABCI() {
+				if err := s.writeClient(encodeFrame(opText, jsonRPCBusyError(&v, "abci_query already in flight, retry"), false)); err != nil {
+					return
+				}
+				msg = nil
+				continue
+			}
+			nonce, err := newWSNonce()
+			if err != nil {
+				v.Reason = reasonParse
+				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
+					return
+				}
+				msg = nil
+				continue
+			}
+			rewritten, err := json.Marshal(wsABCIWireReq{
+				JSONRPC: jsonrpcVer,
+				ID:      nonce,
+				Method:  "abci_query",
+				Params:  params,
+			})
+			if err != nil {
+				v.Reason = reasonParse
+				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
+					return
+				}
+				msg = nil
+				continue
+			}
+			var contractRel func()
+			capLimit := 0
+			if v.HasComputeABCI {
+				pc := s.ps.computeGate.getConfig()
+				if len(v.ComputeContracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
+					rel, ok := s.ps.computeGate.contracts.acquireMany(v.ComputeContracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
+					if !ok {
+						if err := s.writeClient(encodeFrame(opText, jsonRPCBusyError(&v, "per-contract compute limit exceeded, retry"), false)); err != nil {
+							return
+						}
+						msg = nil
+						continue
+					}
+					contractRel = rel
+				}
+				capLimit = pc.perNodeMax
+			}
+			acqCtx, acqCancel := context.WithCancel(context.Background())
+			stopWatcher := make(chan struct{})
+			go func() {
+				select {
+				case <-s.stop:
+					acqCancel()
+				case <-stopWatcher:
+				}
+			}()
+			b, status := s.ps.abciGate.acquireForBackend(acqCtx, s.backendKey, capLimit)
+			close(stopWatcher)
+			acqCancel()
+			if status != 0 {
+				if contractRel != nil {
+					contractRel()
+				}
+				if status == 499 {
+					return
+				}
+				errMsg := "abci_query queue full, retry"
+				if status == http.StatusServiceUnavailable {
+					errMsg = "no healthy backend"
+				}
+				if err := s.writeClient(encodeFrame(opText, jsonRPCBusyError(&v, errMsg), false)); err != nil {
+					return
+				}
+				msg = nil
+				continue
+			}
+			quotedNonce := []byte(strconv.Quote(nonce))
+			forwardMsg = rewritten
+			var relOnce sync.Once
+			pending = &wsPendingABCI{
+				nonce:       nonce,
+				quotedNonce: quotedNonce,
+				origID:      origID,
+				release: func() {
+					relOnce.Do(func() {
+						s.ps.abciGate.release(b)
+						if contractRel != nil {
+							contractRel()
+						}
+					})
+				},
+			}
+			s.abciMu.Lock()
+			pending.timer = time.AfterFunc(s.ps.abciGate.backendTimeout(), func() {
+				s.expirePendingABCI(pending)
+			})
+			s.abciActive = pending
+			s.abciMu.Unlock()
+		}
+		if err := s.writeNode(encodeFrame(msgOp, forwardMsg, true)); err != nil {
+			if pending != nil {
+				s.releasePendingABCI(pending)
+			}
 			return
 		}
 		msg = nil

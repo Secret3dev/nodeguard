@@ -1,7 +1,9 @@
 package main
 
-// RPC and LCD reverse proxy handlers. Each handler buffers the request body
-// (up to 4 MiB), runs the policy check, and proxies allowed requests to a
+// RPC and LCD reverse proxy handlers. Each handler runs optional User-Agent
+// rate limits, buffers the request body (up to 4 MiB), runs the policy check,
+// routes to the host's configured pool (or default pool), applies bounded
+// concurrency gates for heavy abci_query and compute paths, and proxies to a
 // healthy backend. The RPC handler also routes /websocket to the WebSocket
 // proxy.
 
@@ -9,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"math/rand/v2"
@@ -17,26 +20,47 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+const maxABCIResponseBytes = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
+
+type healthEntry struct {
+	healthy     bool
+	consecFails int
+}
+
+type poolState struct {
+	name        string
+	computeGate *ComputeGate
+	abciGate    *ABCIGate
+	lcdABCIGate *ABCIGate
+}
+
 // Guard is the top-level handler that manages both RPC and LCD listeners.
 type Guard struct {
-	cfg    atomic.Pointer[settings]
-	cfgGen atomic.Uint64
-	logf   func(string, ...any)
+	cfg     atomic.Pointer[settings]
+	cfgGen  atomic.Uint64
+	applyMu sync.Mutex
+	logf    func(string, ...any)
 
 	rpcHealthMu sync.Mutex
-	rpcHealthy  map[string]bool
+	rpcHealth   map[string]*healthEntry
 
 	lcdHealthMu sync.Mutex
-	lcdHealthy  map[string]bool
+	lcdHealth   map[string]*healthEntry
 
-	gate *ComputeGate
-	ws   wsSlots
+	poolsMu  sync.RWMutex
+	pools    map[string]*poolState
+	gate     *ComputeGate // default pool compute gate
+	abciGate *ABCIGate    // default pool RPC ABCI gate
+
+	ua *uaLimiter
+	ws wsSlots
 
 	dialTimeout      time.Duration
 	handshakeTimeout time.Duration
@@ -65,16 +89,16 @@ func NewGuard(cfg *settings, logf func(string, ...any)) *Guard {
 	}
 	dialer := &net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           dialer.DialContext,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		Proxy:               nil,
+		DialContext:         dialer.DialContext,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
 	}
 	g := &Guard{
 		logf:             logf,
-		rpcHealthy:       map[string]bool{},
-		lcdHealthy:       map[string]bool{},
+		rpcHealth:        map[string]*healthEntry{},
+		lcdHealth:        map[string]*healthEntry{},
+		pools:            map[string]*poolState{},
 		reasons:          map[Reason]uint64{},
 		dialTimeout:      5 * time.Second,
 		handshakeTimeout: 30 * time.Second,
@@ -100,9 +124,20 @@ func NewGuard(cfg *settings, logf func(string, ...any)) *Guard {
 			},
 		},
 	}
-	g.gate = newComputeGate(g)
+	g.ua = newUALimiter(cfg.uaRules)
 	g.cfg.Store(cfg)
-	g.gate.applyBackends(cfg.lcdBackends)
+
+	defState := &poolState{
+		name:        "",
+		computeGate: newComputeGate(g, "", cfg.compute),
+		abciGate:    newABCIGate(g, "", cfg.abci),
+		lcdABCIGate: newABCIGate(g, "", cfg.abci),
+	}
+	g.pools[""] = defState
+	g.gate = defState.computeGate
+	g.abciGate = defState.abciGate
+
+	g.applyPools(cfg, nil, nil)
 	return g
 }
 
@@ -110,14 +145,167 @@ func (g *Guard) config() *settings { return g.cfg.Load() }
 
 func (g *Guard) Settings() *settings { return g.cfg.Load() }
 
+func (g *Guard) snapshotKnownHealth() (rpcKnown, lcdKnown map[string]bool) {
+	g.rpcHealthMu.Lock()
+	rpcKnown = make(map[string]bool, len(g.rpcHealth))
+	for k, e := range g.rpcHealth {
+		rpcKnown[k] = e.healthy
+	}
+	g.rpcHealthMu.Unlock()
+
+	g.lcdHealthMu.Lock()
+	lcdKnown = make(map[string]bool, len(g.lcdHealth))
+	for k, e := range g.lcdHealth {
+		lcdKnown[k] = e.healthy
+	}
+	g.lcdHealthMu.Unlock()
+	return rpcKnown, lcdKnown
+}
+
+func (g *Guard) applyPools(cfg *settings, rpcKnown, lcdKnown map[string]bool) {
+	g.poolsMu.Lock()
+	defer g.poolsMu.Unlock()
+
+	defState := g.pools[""]
+	if cfg.defaultPool != nil {
+		defState.computeGate.applyConfigAndBackends(cfg.defaultPool.compute, cfg.defaultPool.lcdBackends, lcdKnown)
+		defState.abciGate.applyConfigAndBackends(cfg.defaultPool.abci, cfg.defaultPool.rpcBackends, true, rpcKnown)
+		defState.lcdABCIGate.applyConfigAndBackends(cfg.defaultPool.abci, cfg.defaultPool.lcdBackends, true, lcdKnown)
+	} else {
+		defState.computeGate.applyConfigAndBackends(cfg.compute, nil, lcdKnown)
+		defState.abciGate.applyConfigAndBackends(cfg.abci, nil, true, rpcKnown)
+		defState.lcdABCIGate.applyConfigAndBackends(cfg.abci, nil, true, lcdKnown)
+	}
+
+	seen := map[string]bool{"": true}
+	for name, pp := range cfg.pools {
+		seen[name] = true
+		ps := g.pools[name]
+		if ps == nil {
+			ps = &poolState{
+				name:        name,
+				computeGate: newComputeGate(g, name, pp.compute),
+				abciGate:    newABCIGate(g, name, pp.abci),
+				lcdABCIGate: newABCIGate(g, name, pp.abci),
+			}
+			g.pools[name] = ps
+		}
+		ps.computeGate.applyConfigAndBackends(pp.compute, pp.lcdBackends, lcdKnown)
+		ps.abciGate.applyConfigAndBackends(pp.abci, pp.rpcBackends, true, rpcKnown)
+		ps.lcdABCIGate.applyConfigAndBackends(pp.abci, pp.lcdBackends, true, lcdKnown)
+	}
+	for name, ps := range g.pools {
+		if seen[name] {
+			continue
+		}
+		ps.computeGate.applyConfigAndBackends(cfg.compute, nil, nil)
+		ps.abciGate.applyConfigAndBackends(cfg.abci, nil, true, nil)
+		ps.lcdABCIGate.applyConfigAndBackends(cfg.abci, nil, true, nil)
+	}
+}
+
+func (g *Guard) cleanupRemovedPools(cfg *settings) {
+	g.poolsMu.Lock()
+	defer g.poolsMu.Unlock()
+	for name, ps := range g.pools {
+		if name == "" || cfg.pools[name] != nil {
+			continue
+		}
+		if ps.computeGate.ng.empty() && ps.abciGate.ng.empty() && ps.lcdABCIGate.ng.empty() {
+			delete(g.pools, name)
+		}
+	}
+}
+
+// Apply installs a new validated config in place. Serialized across Watch and
+// SIGHUP callers; pools and preserved health state are installed before the
+// new config becomes visible to incoming requests.
 func (g *Guard) Apply(cfg *settings) {
+	g.applyMu.Lock()
+	defer g.applyMu.Unlock()
+
+	rpcKnown, lcdKnown := g.snapshotKnownHealth()
+	g.applyPools(cfg, rpcKnown, lcdKnown)
+
 	g.rpcHealthMu.Lock()
 	g.lcdHealthMu.Lock()
 	g.cfgGen.Add(1)
 	g.cfg.Store(cfg)
+	g.pruneHealthLocked(cfg)
 	g.lcdHealthMu.Unlock()
 	g.rpcHealthMu.Unlock()
-	g.gate.applyBackends(cfg.lcdBackends)
+
+	g.cleanupRemovedPools(cfg)
+	g.ua.apply(cfg.uaRules)
+}
+
+func (g *Guard) pruneHealthLocked(cfg *settings) {
+	rpcKeys := map[string]bool{}
+	lcdKeys := map[string]bool{}
+	addPool := func(p *parsedPool) {
+		if p == nil {
+			return
+		}
+		for _, b := range p.rpcBackends {
+			rpcKeys[b.url.String()] = true
+		}
+		for _, b := range p.lcdBackends {
+			lcdKeys[b.url.String()] = true
+		}
+	}
+	addPool(cfg.defaultPool)
+	for _, p := range cfg.pools {
+		addPool(p)
+	}
+	for k := range g.rpcHealth {
+		if !rpcKeys[k] {
+			delete(g.rpcHealth, k)
+		}
+	}
+	for k := range g.lcdHealth {
+		if !lcdKeys[k] {
+			delete(g.lcdHealth, k)
+		}
+	}
+}
+
+func (g *Guard) markRPCDialFailed(key string) {
+	threshold := g.config().healthFailThreshold
+	g.rpcHealthMu.Lock()
+	g.rpcHealth[key] = &healthEntry{healthy: false, consecFails: threshold}
+	g.rpcHealthMu.Unlock()
+
+	g.poolsMu.RLock()
+	for _, ps := range g.pools {
+		ps.abciGate.markUnhealthy(key)
+	}
+	g.poolsMu.RUnlock()
+}
+
+func (g *Guard) markLCDDialFailed(key string) {
+	threshold := g.config().healthFailThreshold
+	g.lcdHealthMu.Lock()
+	g.lcdHealth[key] = &healthEntry{healthy: false, consecFails: threshold}
+	g.lcdHealthMu.Unlock()
+
+	g.poolsMu.RLock()
+	for _, ps := range g.pools {
+		ps.computeGate.markUnhealthy(key)
+		ps.lcdABCIGate.markUnhealthy(key)
+	}
+	g.poolsMu.RUnlock()
+}
+
+func (g *Guard) resolvePool(host string) (*parsedPool, *poolState) {
+	cfg := g.config()
+	pp := cfg.lookupPool(host)
+	if pp == nil {
+		return nil, nil
+	}
+	g.poolsMu.RLock()
+	ps := g.pools[pp.name]
+	g.poolsMu.RUnlock()
+	return pp, ps
 }
 
 func (g *Guard) countBlock(why Reason, where string) {
@@ -129,6 +317,16 @@ func (g *Guard) countBlock(why Reason, where string) {
 	if now-last >= int64(time.Second) && g.lastLog.CompareAndSwap(last, now) {
 		g.logf("blocked %s: %s", where, why)
 	}
+}
+
+func (g *Guard) checkUARateLimit(w http.ResponseWriter, r *http.Request) bool {
+	if _, ok := g.ua.allow(r.Host, r.Header.Get("User-Agent")); !ok {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "rate limit exceeded, retry", http.StatusTooManyRequests)
+		return false
+	}
+	return true
 }
 
 // ---- client IP extraction -------------------------------------------------
@@ -185,15 +383,17 @@ func isTrusted(ipStr string, nets []*net.IPNet) bool {
 	return false
 }
 
-// ---- RPC backend pool -----------------------------------------------------
+// ---- backend pools & health hysteresis ------------------------------------
 
-func (g *Guard) pickRPCBackends(n int) []*url.URL {
-	cfg := g.config()
+func (g *Guard) pickRPCBackends(p *parsedPool, n int) []*url.URL {
+	if p == nil {
+		return nil
+	}
 	g.rpcHealthMu.Lock()
 	var ok []*url.URL
-	for _, b := range cfg.rpcBackends {
+	for _, b := range p.rpcBackends {
 		key := b.url.String()
-		if h, seen := g.rpcHealthy[key]; !seen || h {
+		if e, seen := g.rpcHealth[key]; !seen || e.healthy {
 			ok = append(ok, b.url)
 		}
 	}
@@ -205,13 +405,15 @@ func (g *Guard) pickRPCBackends(n int) []*url.URL {
 	return ok
 }
 
-func (g *Guard) pickLCDBackend() *url.URL {
-	cfg := g.config()
+func (g *Guard) pickLCDBackend(p *parsedPool) *url.URL {
+	if p == nil {
+		return nil
+	}
 	g.lcdHealthMu.Lock()
 	var ok []*url.URL
-	for _, b := range cfg.lcdBackends {
+	for _, b := range p.lcdBackends {
 		key := b.url.String()
-		if h, seen := g.lcdHealthy[key]; !seen || h {
+		if e, seen := g.lcdHealth[key]; !seen || e.healthy {
 			ok = append(ok, b.url)
 		}
 	}
@@ -255,59 +457,155 @@ func (g *Guard) probeURL(ctx context.Context, rawURL string) bool {
 	return true
 }
 
+// applyHysteresisLocked updates health entries with consecutive-failure
+// hysteresis and returns the effective key -> healthy map.
+//   - First probe ever: ok -> healthy; !ok -> immediately unhealthy.
+//   - Previously healthy: stays healthy until threshold consecutive failures.
+//   - Previously unhealthy: recovers immediately on any single ok probe.
+func applyHysteresisLocked(state map[string]*healthEntry, raw map[string]bool, threshold int, kind string, logf func(string, ...any)) map[string]bool {
+	if threshold < 1 {
+		threshold = 1
+	}
+	effective := make(map[string]bool, len(raw))
+	for k, ok := range raw {
+		e, seen := state[k]
+		if !seen {
+			e = &healthEntry{}
+			state[k] = e
+			if ok {
+				e.healthy = true
+				e.consecFails = 0
+			} else {
+				e.healthy = false
+				e.consecFails = 1
+			}
+			effective[k] = e.healthy
+			continue
+		}
+		if ok {
+			wasHealthy := e.healthy
+			e.consecFails = 0
+			e.healthy = true
+			if !wasHealthy && logf != nil {
+				logf("%s backend %s recovered (healthy)", kind, k)
+			}
+		} else {
+			e.consecFails++
+			if e.healthy && e.consecFails >= threshold {
+				e.healthy = false
+				if logf != nil {
+					logf("%s backend %s drained after %d consecutive probe failures", kind, k, e.consecFails)
+				}
+			}
+		}
+		effective[k] = e.healthy
+	}
+	return effective
+}
+
+func collectUniqueBackends(cfg *settings, isRPC bool) []*parsedBackend {
+	seen := map[string]bool{}
+	var out []*parsedBackend
+	add := func(list []*parsedBackend) {
+		for _, b := range list {
+			k := b.url.String()
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, b)
+			}
+		}
+	}
+	if cfg.defaultPool != nil {
+		if isRPC {
+			add(cfg.defaultPool.rpcBackends)
+		} else {
+			add(cfg.defaultPool.lcdBackends)
+		}
+	}
+	for _, p := range cfg.pools {
+		if isRPC {
+			add(p.rpcBackends)
+		} else {
+			add(p.lcdBackends)
+		}
+	}
+	return out
+}
+
 func (g *Guard) probeRPCAll(ctx context.Context) {
 	gen := g.cfgGen.Load()
 	cfg := g.config()
+	backends := collectUniqueBackends(cfg, true)
 	var wg sync.WaitGroup
-	results := map[string]bool{}
+	raw := make(map[string]bool, len(backends))
 	var mu sync.Mutex
-	for _, b := range cfg.rpcBackends {
+	for _, b := range backends {
 		wg.Add(1)
 		go func(b *parsedBackend) {
 			defer wg.Done()
 			ok := g.probeURL(ctx, b.healthURL)
 			mu.Lock()
-			results[b.url.String()] = ok
+			raw[b.url.String()] = ok
 			mu.Unlock()
 		}(b)
 	}
 	wg.Wait()
+
 	g.rpcHealthMu.Lock()
-	if g.cfgGen.Load() == gen {
-		g.rpcHealthy = results
+	same := g.cfgGen.Load() == gen
+	var effective map[string]bool
+	if same {
+		effective = applyHysteresisLocked(g.rpcHealth, raw, cfg.healthFailThreshold, "rpc", g.logf)
 	}
 	g.rpcHealthMu.Unlock()
+
+	if same {
+		g.poolsMu.RLock()
+		for _, ps := range g.pools {
+			ps.abciGate.applyHealth(effective)
+		}
+		g.poolsMu.RUnlock()
+	}
 }
 
 func (g *Guard) probeLCDAll(ctx context.Context) {
 	gen := g.cfgGen.Load()
 	cfg := g.config()
-	results := map[string]bool{}
+	backends := collectUniqueBackends(cfg, false)
+	raw := make(map[string]bool, len(backends))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for _, b := range cfg.lcdBackends {
+	for _, b := range backends {
 		wg.Add(1)
 		go func(b *parsedBackend) {
 			defer wg.Done()
 			ok := g.probeURL(ctx, b.healthURL)
 			mu.Lock()
-			results[b.url.String()] = ok
+			raw[b.url.String()] = ok
 			mu.Unlock()
 		}(b)
 	}
 	wg.Wait()
+
 	g.lcdHealthMu.Lock()
 	same := g.cfgGen.Load() == gen
+	var effective map[string]bool
 	if same {
-		g.lcdHealthy = results
+		effective = applyHysteresisLocked(g.lcdHealth, raw, cfg.healthFailThreshold, "lcd", g.logf)
 	}
 	g.lcdHealthMu.Unlock()
+
 	if same {
-		g.gate.applyHealth(results)
+		g.poolsMu.RLock()
+		for _, ps := range g.pools {
+			ps.computeGate.applyHealth(effective)
+			ps.lcdABCIGate.applyHealth(effective)
+		}
+		g.poolsMu.RUnlock()
 	}
 }
 
-// ProbeAll probes every RPC and LCD backend.
+// ProbeAll probes every RPC and LCD backend across all pools.
 func (g *Guard) ProbeAll(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -363,7 +661,8 @@ func (g *Guard) Watch(ctx context.Context, file string, every time.Duration) {
 		}
 		g.Apply(cfg)
 		g.ProbeAll(ctx)
-		g.logf("reloaded %s: rpc_backends=%d lcd_backends=%d", file, len(cfg.rpcBackends), len(cfg.lcdBackends))
+		g.logf("reloaded %s: rpc_backends=%d lcd_backends=%d pools=%d",
+			file, len(cfg.rpcBackends), len(cfg.lcdBackends), len(cfg.pools))
 	}
 }
 
@@ -373,10 +672,232 @@ type RPCHandler struct {
 	guard *Guard
 }
 
+func jsonRPCBusyError(v *RPCVerdict, msg string) []byte {
+	one := func(id json.RawMessage) map[string]any {
+		if len(bytes.TrimSpace(id)) == 0 {
+			id = json.RawMessage("null")
+		}
+		return map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"error": map[string]any{
+				"code":    -32005,
+				"message": msg,
+			},
+		}
+	}
+	var out any
+	if v != nil && v.Batch && len(v.IDs) > 0 {
+		arr := make([]any, 0, len(v.IDs))
+		for _, id := range v.IDs {
+			arr = append(arr, one(id))
+		}
+		out = arr
+	} else {
+		var id json.RawMessage
+		if v != nil && len(v.IDs) > 0 {
+			id = v.IDs[0]
+		}
+		out = one(id)
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+func writeABCI429(w http.ResponseWriter, v *RPCVerdict, msg string) {
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	if v != nil && v.HasABCIQuery {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write(append(jsonRPCBusyError(v, msg), '\n'))
+		return
+	}
+	http.Error(w, msg, http.StatusTooManyRequests)
+}
+
+func writeLCDError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	code := 7
+	if status == http.StatusBadRequest {
+		code = 3
+	}
+	w.WriteHeader(status)
+	b, _ := json.Marshal(map[string]any{"code": code, "message": msg, "details": []any{}})
+	_, _ = w.Write(append(b, '\n'))
+}
+
+// serveGatedABCI acquires an ABCI gate slot with dial-error failover across
+// healthy peers and buffers responses up to maxABCIResponseBytes so the
+// backend slot is released before slow downstream clients finish draining.
+func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []byte, gate *ABCIGate, kind string, capLimit int, v *RPCVerdict) {
+	var client *http.Client
+	if kind == "rpc" {
+		client = g.rpcClient
+	} else {
+		client = g.lcdClient
+	}
+	timeout := gate.backendTimeout()
+	var exclude map[string]bool
+	hadDialFail := false
+
+	for attempt := 0; attempt < maxDialFailoverTries; attempt++ {
+		b, status := gate.acquireExcluding(r.Context(), capLimit, exclude)
+		switch status {
+		case 0:
+		case http.StatusTooManyRequests:
+			writeABCI429(w, v, "abci_query queue full, retry")
+			return
+		case http.StatusServiceUnavailable:
+			if hadDialFail {
+				http.Error(w, "backend error", http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "no healthy backend", http.StatusServiceUnavailable)
+			return
+		default:
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		target := *b.target
+		target.Path = joinPath(b.target.Path, r.URL.Path)
+		target.RawQuery = r.URL.RawQuery
+		if r.URL.RawPath != "" {
+			target.RawPath = joinPath(b.target.Path, r.URL.RawPath)
+		}
+
+		outReq, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(body))
+		if err != nil {
+			cancel()
+			gate.release(b)
+			b.errors.Add(1)
+			http.Error(w, "backend error", http.StatusBadGateway)
+			return
+		}
+		for k, vs := range r.Header {
+			if strings.EqualFold(k, "Host") {
+				continue
+			}
+			outReq.Header[k] = append([]string(nil), vs...)
+		}
+		stripHopByHop(outReq.Header)
+		outReq.Host = r.Host
+		outReq.ContentLength = int64(len(body))
+
+		resp, err := client.Do(outReq)
+		if err != nil {
+			cancel()
+			gate.release(b)
+			if isDialError(err) && attempt < maxDialFailoverTries-1 && r.Context().Err() == nil {
+				b.errors.Add(1)
+				if kind == "rpc" {
+					g.markRPCDialFailed(b.key)
+				} else {
+					g.markLCDDialFailed(b.key)
+				}
+				if exclude == nil {
+					exclude = map[string]bool{}
+				}
+				exclude[b.key] = true
+				hadDialFail = true
+				continue
+			}
+			if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+				b.canceled.Add(1)
+				w.WriteHeader(499)
+				return
+			}
+			b.errors.Add(1)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				http.Error(w, "backend timeout", http.StatusGatewayTimeout)
+				return
+			}
+			g.logf("proxy %s abci_query: %v", kind, err)
+			http.Error(w, "backend error", http.StatusBadGateway)
+			return
+		}
+
+		// Read up to maxABCIResponseBytes while holding the gate slot; if the
+		// full upstream body fits, close upstream and release the slot before
+		// writing to a potentially slow client.
+		buf, readErr := io.ReadAll(io.LimitReader(resp.Body, maxABCIResponseBytes+1))
+		fullBuffered := len(buf) <= maxABCIResponseBytes && readErr == nil
+		if fullBuffered {
+			resp.Body.Close()
+			cancel()
+			gate.release(b)
+		}
+
+		if readErr != nil {
+			resp.Body.Close()
+			cancel()
+			gate.release(b)
+			if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+				b.canceled.Add(1)
+				w.WriteHeader(499)
+				return
+			}
+			b.errors.Add(1)
+			http.Error(w, "backend error", http.StatusBadGateway)
+			return
+		}
+
+		if rc := http.NewResponseController(w); rc != nil {
+			_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+			defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+		}
+		respHdr := make(http.Header, len(resp.Header))
+		for k, vs := range resp.Header {
+			respHdr[k] = append([]string(nil), vs...)
+		}
+		stripHopByHop(respHdr)
+		for k, vs := range respHdr {
+			w.Header()[k] = vs
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(buf)
+		if !fullBuffered {
+			_, copyErr := io.Copy(w, resp.Body)
+			resp.Body.Close()
+			cancel()
+			gate.release(b)
+			if copyErr != nil {
+				b.errors.Add(1)
+				panic(http.ErrAbortHandler)
+			}
+		} else {
+			cancel()
+		}
+		b.served.Add(1)
+		return
+	}
+}
+
+func isGenuineCORSPreflight(r *http.Request, body []byte) bool {
+	return r.Method == http.MethodOptions &&
+		len(body) == 0 &&
+		strings.TrimSpace(r.Header.Get("Origin")) != "" &&
+		strings.TrimSpace(r.Header.Get("Access-Control-Request-Method")) != ""
+}
+
+func isRPCABCIPath(r *http.Request) bool {
+	rawPath := r.URL.Path
+	if r.URL.RawPath != "" {
+		rawPath = r.URL.RawPath
+	}
+	return strings.ToLower(path.Clean("/"+decodePathLenient(rawPath))) == "/abci_query"
+}
+
 func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	clean := strings.ToLower(path.Clean("/" + r.URL.Path))
 	if clean == "/_health" {
 		h.guard.serveHealth(w, r)
+		return
+	}
+	if !h.guard.checkUARateLimit(w, r) {
 		return
 	}
 	if clean == "/websocket" {
@@ -411,7 +932,49 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	backends := h.guard.pickRPCBackends(3)
+	pp, ps := h.guard.resolvePool(r.Host)
+	if pp == nil || ps == nil {
+		http.Error(w, "no backend pool for host", http.StatusBadGateway)
+		return
+	}
+
+	if !isGenuineCORSPreflight(r, body) || isRPCABCIPath(r) {
+		isABCI, isCompute, invalidCompute, contracts := inspectRPCABCI(r, body, v)
+		if invalidCompute {
+			h.guard.rpcBlocked.Add(1)
+			h.guard.countBlock(reasonParse, "rpc")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusBadRequest)
+			if v == nil {
+				v = &RPCVerdict{}
+			}
+			v.Reason = reasonParse
+			_, _ = w.Write(append(JSONRPCError(*v), '\n'))
+			return
+		}
+		if isABCI {
+			capLimit := 0
+			if isCompute {
+				pc := ps.computeGate.getConfig()
+				if len(contracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
+					rel, ok := ps.computeGate.contracts.acquireMany(contracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
+					if !ok {
+						writeABCI429(w, v, "per-contract compute limit exceeded, retry")
+						return
+					}
+					if rel != nil {
+						defer rel()
+					}
+				}
+				capLimit = pc.perNodeMax
+			}
+			h.guard.serveGatedABCI(w, r, body, ps.abciGate, "rpc", capLimit, v)
+			return
+		}
+	}
+
+	backends := h.guard.pickRPCBackends(pp, 3)
 	if len(backends) == 0 {
 		http.Error(w, "no healthy RPC backend", http.StatusBadGateway)
 		return
@@ -432,6 +995,18 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.guard.serveHealth(w, r)
 		return
 	}
+	if !h.guard.checkUARateLimit(w, r) {
+		return
+	}
+
+	if strings.TrimSpace(r.Header.Get("X-HTTP-Method-Override")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Method-Override")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Http-Method")) != "" {
+		h.guard.lcdBlocked.Add(1)
+		h.guard.countBlock(reasonParse, "lcd")
+		writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+		return
+	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
@@ -448,27 +1023,53 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if why != allow {
 		h.guard.lcdBlocked.Add(1)
 		h.guard.countBlock(why, "lcd")
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		code := 7
-		if why.Status() == http.StatusBadRequest {
-			code = 3
-		}
-		w.WriteHeader(why.Status())
-		b, _ := json.Marshal(map[string]any{"code": code, "message": string(why), "details": []any{}})
-		_, _ = w.Write(append(b, '\n'))
+		writeLCDError(w, why.Status(), string(why))
 		return
 	}
 
 	h.guard.lcdChecked.Add(1)
 
-	if isComputePath(cleanPath) {
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		h.guard.gate.ServeCompute(w, r)
+	pp, ps := h.guard.resolvePool(r.Host)
+	if pp == nil || ps == nil {
+		http.Error(w, "no backend pool for host", http.StatusBadGateway)
 		return
 	}
 
-	backend := h.guard.pickLCDBackend()
+	if !isGenuineCORSPreflight(r, body) {
+		rawPath := r.URL.Path
+		if r.URL.RawPath != "" {
+			rawPath = r.URL.RawPath
+		}
+		if isComputePath(r.URL.Path) || (r.URL.RawPath != "" && isComputePath(r.URL.RawPath)) {
+			contract, invalid := extractContractAddress(rawPath, r.Header.Get("Content-Type"), body)
+			if invalid {
+				h.guard.lcdBlocked.Add(1)
+				h.guard.countBlock(reasonParse, "lcd")
+				writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+				return
+			}
+			ps.computeGate.ServeCompute(w, r, body, contract)
+			return
+		}
+
+		isABCI, isCompute, invalidABCI, contract := inspectLCDABCI(rawPath, r.URL.RawQuery, r.Header.Get("Content-Type"), body)
+		if invalidABCI {
+			h.guard.lcdBlocked.Add(1)
+			h.guard.countBlock(reasonParse, "lcd")
+			writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+			return
+		}
+		if isCompute {
+			ps.computeGate.ServeCompute(w, r, body, contract)
+			return
+		}
+		if isABCI {
+			h.guard.serveGatedABCI(w, r, body, ps.lcdABCIGate, "lcd", 0, nil)
+			return
+		}
+	}
+
+	backend := h.guard.pickLCDBackend(pp)
 	if backend == nil {
 		http.Error(w, "no healthy LCD backend", http.StatusBadGateway)
 		return
@@ -512,18 +1113,24 @@ func joinPath(base, suffix string) string {
 }
 
 func (g *Guard) proxyToBackend(w http.ResponseWriter, r *http.Request, body []byte, backends []*url.URL, kind string) {
-	cfg := g.config()
+	g.proxyToBackendWithTimeout(w, r, body, backends, kind, g.config().backendTimeout)
+}
+
+func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request, body []byte, backends []*url.URL, kind string, timeout time.Duration) (served bool, canceled bool) {
 	var client *http.Client
 	if kind == "rpc" {
 		client = g.rpcClient
 	} else {
 		client = g.lcdClient
 	}
+	if timeout <= 0 {
+		timeout = g.config().backendTimeout
+	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), cfg.backendTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(cfg.backendTimeout))
+		_ = rc.SetWriteDeadline(time.Now().Add(timeout))
 		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	}
 
@@ -554,6 +1161,16 @@ func (g *Guard) proxyToBackend(w http.ResponseWriter, r *http.Request, body []by
 		resp, err := client.Do(outReq)
 		if err != nil {
 			lastErr = err
+			if isDialError(err) && r.Context().Err() == nil {
+				if kind == "rpc" {
+					g.markRPCDialFailed(backend.String())
+				} else {
+					g.markLCDDialFailed(backend.String())
+				}
+			}
+			if r.Context().Err() != nil {
+				break
+			}
 			continue
 		}
 
@@ -568,21 +1185,43 @@ func (g *Guard) proxyToBackend(w http.ResponseWriter, r *http.Request, body []by
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
 		resp.Body.Close()
-		return
+		return true, false
 	}
 
+	if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		w.WriteHeader(499)
+		return false, true
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		http.Error(w, "backend timeout", http.StatusGatewayTimeout)
+		return false, false
+	}
 	g.logf("proxy %s: all backends failed: %v", kind, lastErr)
 	http.Error(w, "backend error", http.StatusBadGateway)
+	return false, false
 }
 
 // ---- health endpoint ------------------------------------------------------
 
+type PoolHealth struct {
+	RPCBackends int             `json:"rpc_backends"`
+	RPCHealthy  int             `json:"rpc_healthy"`
+	LCDBackends int             `json:"lcd_backends"`
+	LCDHealthy  int             `json:"lcd_healthy"`
+	Compute     ComputeSnapshot `json:"compute"`
+	ABCI        GateSnapshot    `json:"abci"`
+}
+
 type HealthStatus struct {
-	Status  string          `json:"status"`
-	RPC     RPCHealth       `json:"rpc"`
-	LCD     LCDHealth       `json:"lcd"`
-	Compute ComputeSnapshot `json:"compute"`
-	WS      WSHealth        `json:"ws"`
+	Status              string                `json:"status"`
+	HealthFailThreshold int                   `json:"health_fail_threshold"`
+	RPC                 RPCHealth             `json:"rpc"`
+	LCD                 LCDHealth             `json:"lcd"`
+	Compute             ComputeSnapshot       `json:"compute"`
+	ABCI                GateSnapshot          `json:"abci"`
+	WS                  WSHealth              `json:"ws"`
+	UARateLimits        UARateLimitSnapshot   `json:"ua_rate_limits"`
+	Pools               map[string]PoolHealth `json:"pools,omitempty"`
 }
 
 type RPCHealth struct {
@@ -609,51 +1248,103 @@ type WSHealth struct {
 	Max     int    `json:"max"`
 }
 
-func (g *Guard) Snapshot() HealthStatus {
-	cfg := g.config()
-
-	rpcHealthy := 0
+func (g *Guard) countPoolHealthy(p *parsedPool) (rpcHealthy, lcdHealthy int) {
+	if p == nil {
+		return 0, 0
+	}
 	g.rpcHealthMu.Lock()
-	for _, b := range cfg.rpcBackends {
-		if h, seen := g.rpcHealthy[b.url.String()]; !seen || h {
+	for _, b := range p.rpcBackends {
+		if e, seen := g.rpcHealth[b.url.String()]; !seen || e.healthy {
 			rpcHealthy++
 		}
 	}
 	g.rpcHealthMu.Unlock()
 
-	lcdHealthy := 0
 	g.lcdHealthMu.Lock()
-	for _, b := range cfg.lcdBackends {
-		if h, seen := g.lcdHealthy[b.url.String()]; !seen || h {
+	for _, b := range p.lcdBackends {
+		if e, seen := g.lcdHealth[b.url.String()]; !seen || e.healthy {
 			lcdHealthy++
 		}
 	}
 	g.lcdHealthMu.Unlock()
+	return rpcHealthy, lcdHealthy
+}
+
+func (g *Guard) Snapshot() HealthStatus {
+	cfg := g.config()
+
+	totalRPC, totalRPCHealthy := 0, 0
+	totalLCD, totalLCDHealthy := 0, 0
+	degraded := false
+
+	if cfg.defaultPool != nil {
+		rh, lh := g.countPoolHealthy(cfg.defaultPool)
+		totalRPC += len(cfg.defaultPool.rpcBackends)
+		totalRPCHealthy += rh
+		totalLCD += len(cfg.defaultPool.lcdBackends)
+		totalLCDHealthy += lh
+		if (len(cfg.defaultPool.rpcBackends) > 0 && rh == 0) || (len(cfg.defaultPool.lcdBackends) > 0 && lh == 0) {
+			degraded = true
+		}
+	}
+
+	var poolsHealth map[string]PoolHealth
+	if len(cfg.pools) > 0 {
+		poolsHealth = make(map[string]PoolHealth, len(cfg.pools))
+		names := make([]string, 0, len(cfg.pools))
+		for name := range cfg.pools {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		g.poolsMu.RLock()
+		for _, name := range names {
+			pp := cfg.pools[name]
+			ps := g.pools[name]
+			rh, lh := g.countPoolHealthy(pp)
+			totalRPC += len(pp.rpcBackends)
+			totalRPCHealthy += rh
+			totalLCD += len(pp.lcdBackends)
+			totalLCDHealthy += lh
+			if (len(pp.rpcBackends) > 0 && rh == 0) || (len(pp.lcdBackends) > 0 && lh == 0) {
+				degraded = true
+			}
+			var ph PoolHealth
+			ph.RPCBackends = len(pp.rpcBackends)
+			ph.RPCHealthy = rh
+			ph.LCDBackends = len(pp.lcdBackends)
+			ph.LCDHealthy = lh
+			if ps != nil {
+				ph.Compute = ps.computeGate.snapshot()
+				ph.ABCI = ps.abciGate.snapshot()
+			}
+			poolsHealth[name] = ph
+		}
+		g.poolsMu.RUnlock()
+	}
 
 	wsOpen, wsClients := g.ws.count()
 	status := "ok"
-	if rpcHealthy == 0 && len(cfg.rpcBackends) > 0 {
-		status = "degraded"
-	}
-	if lcdHealthy == 0 && len(cfg.lcdBackends) > 0 {
+	if degraded {
 		status = "degraded"
 	}
 
 	return HealthStatus{
-		Status: status,
+		Status:              status,
+		HealthFailThreshold: cfg.healthFailThreshold,
 		RPC: RPCHealth{
-			Backends: len(cfg.rpcBackends),
-			Healthy:  rpcHealthy,
+			Backends: totalRPC,
+			Healthy:  totalRPCHealthy,
 			Checked:  g.rpcChecked.Load(),
 			Blocked:  g.rpcBlocked.Load(),
 		},
 		LCD: LCDHealth{
-			Backends: len(cfg.lcdBackends),
-			Healthy:  lcdHealthy,
+			Backends: totalLCD,
+			Healthy:  totalLCDHealthy,
 			Checked:  g.lcdChecked.Load(),
 			Blocked:  g.lcdBlocked.Load(),
 		},
-		Compute: g.gate.snapshot(),
+		Compute:      g.gate.snapshot(),
+		ABCI:         g.abciGate.snapshot(),
 		WS: WSHealth{
 			Open:    wsOpen,
 			Clients: wsClients,
@@ -663,6 +1354,8 @@ func (g *Guard) Snapshot() HealthStatus {
 			PerIP:   cfg.wsPerIP,
 			Max:     cfg.wsMax,
 		},
+		UARateLimits: g.ua.snapshot(),
+		Pools:        poolsHealth,
 	}
 }
 
