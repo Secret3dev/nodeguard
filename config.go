@@ -45,10 +45,10 @@ const (
 	minHealthFailThreshold     = 1
 	maxHealthFailThreshold     = 10
 
-	maxPerContractMax   = 1000
-	maxRateLimitRPS     = 100000.0
-	maxRateLimitBurst   = 100000
-	maxUARateLimitRules = 64
+	maxPerContractMax    = 1000
+	maxRateLimitRPS      = 100000.0
+	maxRateLimitBurst    = 100000
+	maxUARateLimitRules  = 64
 	maxUAPatternsPerRule = 64
 	maxUAHostsPerRule    = 64
 )
@@ -145,22 +145,22 @@ type UARateLimitRule struct {
 
 // Config is the JSON config file.
 type Config struct {
-	RPCListen      string                `json:"rpc_listen"`
-	LCDListen      string                `json:"lcd_listen"`
-	RPCBackends    []BackendEntry        `json:"rpc_backends"`
-	LCDBackends    []BackendEntry        `json:"lcd_backends"`
-	Pools          map[string]PoolConfig `json:"pools,omitempty"`
-	Hosts          map[string]HostConfig `json:"hosts,omitempty"`
-	TrustedProxies       []string          `json:"trusted_proxies"`
-	WSPerIP              int               `json:"ws_per_ip"`
-	WSMax                int               `json:"ws_max"`
-	WSMsgsPerSec         float64           `json:"ws_msgs_per_sec,omitempty"`
-	WSMsgsBurst          int               `json:"ws_msgs_burst,omitempty"`
-	WSAppIdleTimeoutMS   int               `json:"ws_app_idle_timeout_ms,omitempty"`
-	MaxInflightBodyBytes int64             `json:"max_inflight_body_bytes,omitempty"`
-	Compute              ComputeConfig     `json:"compute"`
-	ABCI                 ABCIConfig        `json:"abci"`
-	UARateLimits         []UARateLimitRule `json:"ua_rate_limits,omitempty"`
+	RPCListen            string                `json:"rpc_listen"`
+	LCDListen            string                `json:"lcd_listen"`
+	RPCBackends          []BackendEntry        `json:"rpc_backends"`
+	LCDBackends          []BackendEntry        `json:"lcd_backends"`
+	Pools                map[string]PoolConfig `json:"pools,omitempty"`
+	Hosts                map[string]HostConfig `json:"hosts,omitempty"`
+	TrustedProxies       []string              `json:"trusted_proxies"`
+	WSPerIP              int                   `json:"ws_per_ip"`
+	WSMax                int                   `json:"ws_max"`
+	WSMsgsPerSec         float64               `json:"ws_msgs_per_sec,omitempty"`
+	WSMsgsBurst          int                   `json:"ws_msgs_burst,omitempty"`
+	WSAppIdleTimeoutMS   int                   `json:"ws_app_idle_timeout_ms,omitempty"`
+	MaxInflightBodyBytes int64                 `json:"max_inflight_body_bytes,omitempty"`
+	Compute              ComputeConfig         `json:"compute"`
+	ABCI                 ABCIConfig            `json:"abci"`
+	UARateLimits         []UARateLimitRule     `json:"ua_rate_limits,omitempty"`
 
 	HealthIntervalMS    int  `json:"health_interval_ms"`
 	HealthTimeoutMS     int  `json:"health_timeout_ms"`

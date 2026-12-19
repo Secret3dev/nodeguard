@@ -28,17 +28,17 @@ import (
 )
 
 const (
-	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsNoncePrefix       = "__ng_abci_"
-	maxExpiredWSNonces  = 16
-	maxWSMessage        = 1 << 20
-	defaultPingInterval = 45 * time.Second
-	opContinue        = 0x0
-	opText            = 0x1
-	opBinary          = 0x2
-	opClose           = 0x8
-	opPing            = 0x9
-	opPong            = 0xA
+	wsGUID               = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsNoncePrefix        = "__ng_abci_"
+	maxExpiredWSNonces   = 16
+	maxWSMessage         = 1 << 20
+	defaultPingInterval  = 45 * time.Second
+	opContinue           = 0x0
+	opText               = 0x1
+	opBinary             = 0x2
+	opClose              = 0x8
+	opPing               = 0x9
+	opPong               = 0xA
 	closeProtocol        = 1002
 	closePolicyViolation = 1008
 	closeTooBig          = 1009
@@ -1426,4 +1426,3 @@ func (s *wsSession) clientToNode() {
 		msg = nil
 	}
 }
-

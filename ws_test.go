@@ -9,7 +9,11 @@ import (
 )
 
 type wsClient struct {
-	t    interface{ Helper(); Fatal(...any); Fatalf(string, ...any) }
+	t interface {
+		Helper()
+		Fatal(...any)
+		Fatalf(string, ...any)
+	}
 	conn net.Conn
 	br   *bufio.Reader
 }

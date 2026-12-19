@@ -481,6 +481,7 @@ func TestLCDBracketQueryKeysRejected(t *testing.T) {
 		"/cosmos/bank/v1beta1/balances/secret1abc?pagination.limit[999999]=1",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit[1000000]=1",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit%5B1000000%5D=1",
+		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit%255B1%255D=1",
 		"/cosmos/base/tendermint/v1beta1/abci_query?path[/store/acc/subspace]=",
 		"/cosmos/base/tendermint/v1beta1/abci_query?path%5B/store/acc/subspace%5D=",
 	}
@@ -513,7 +514,7 @@ func TestLCDBracketQueryKeysRejected(t *testing.T) {
 // ---- 3. Per-pool WS quotas, post-handshake frame rate limiting & app idle --
 
 func TestWebSocketPerPoolQuotaIsolation(t *testing.T) {
-	t.Run("explicit per-pool ws_max prevents starvation", func(t *testing.T) {
+	t.Run("explicit per-pool ws_max enforces per-pool quota", func(t *testing.T) {
 		rpcPub := newFakeRPC(t)
 		rpcPartner := newFakeRPC(t)
 		raw, _ := json.Marshal(map[string]any{
@@ -556,18 +557,18 @@ func TestWebSocketPerPoolQuotaIsolation(t *testing.T) {
 			t.Fatalf("public pool 3rd connect: got %d, want 429", r3.StatusCode)
 		}
 
-		// Partner pool is NOT starved: admits its own connections cleanly!
+		// Partner pool keeps its own per-pool quota and admits connections cleanly.
 		p1, rp1 := dialGuard(t, rpcAddr, "partner-rpc.example.com", "198.51.100.1")
 		if rp1.StatusCode != 101 {
-			t.Fatalf("partner pool #1 starved by public pool: got %d, want 101", rp1.StatusCode)
+			t.Fatalf("partner pool #1 rejected under separate per-pool quota: got %d, want 101", rp1.StatusCode)
 		}
 		defer p1.conn.Close()
 
 		// Partner pool has explicit ws_per_ip=1, so even with exempt_ws_per_ip=true,
-		// a 2nd connection from the SAME IP is capped at 1!
+		// a 2nd connection from the same IP is capped at 1.
 		_, rpDup := dialGuard(t, rpcAddr, "partner-rpc.example.com", "198.51.100.1")
 		if rpDup.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("partner pool explicit ws_per_ip=1 bypassed: got %d, want 429", rpDup.StatusCode)
+			t.Fatalf("partner pool explicit ws_per_ip=1 not enforced: got %d, want 429", rpDup.StatusCode)
 		}
 
 		// A 2nd distinct IP on partner pool succeeds cleanly!
@@ -608,8 +609,8 @@ func TestWebSocketPerPoolQuotaIsolation(t *testing.T) {
 		}
 		_, rpcAddr, _ := startGuard(t, cfg)
 
-		// Flood pool-a up to global ws_max (8) from distinct IPs; pool-a MUST cap
-		// below 8 so pool-b is never starved.
+		// Open connections on pool-a up to global ws_max (8) from distinct IPs;
+		// pool-a must stop below 8 to preserve pool-b's reserved floor.
 		admittedA := 0
 		for i := 0; i < 8; i++ {
 			c, r := dialGuard(t, rpcAddr, "a.example.com", fmt.Sprintf("203.0.113.%d", i+1))
@@ -619,12 +620,12 @@ func TestWebSocketPerPoolQuotaIsolation(t *testing.T) {
 			}
 		}
 		if admittedA >= 8 {
-			t.Fatalf("pool-a consumed all %d global WS slots and starved pool-b", admittedA)
+			t.Fatalf("pool-a consumed %d of 8 global WS slots, exceeding reserved floor cap", admittedA)
 		}
-		// Pool-b MUST still admit connections cleanly!
+		// Pool-b admits connections within its reserved floor.
 		cB, rB := dialGuard(t, rpcAddr, "b.example.com", "203.0.113.100")
 		if rB.StatusCode != 101 {
-			t.Fatalf("pool-b was starved by pool-a: got %d, want 101", rB.StatusCode)
+			t.Fatalf("pool-b reserved floor connection refused: got %d, want 101", rB.StatusCode)
 		}
 		defer cB.conn.Close()
 	})
@@ -745,12 +746,16 @@ func TestWSClientCancelDoesNotDrainBackends(t *testing.T) {
 	}
 	conn.Close()
 
-	// Wait for handler cleanup; neither backend may be marked unhealthy.
+	// Wait for handler cleanup; WS slot must be released and neither backend marked unhealthy.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && g.Snapshot().WS.Open != 0 {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if snap := g.Snapshot(); snap.RPC.Healthy != 2 || snap.ABCI.HealthyBackends != 2 {
+	snap := g.Snapshot()
+	if snap.WS.Open != 0 {
+		t.Fatalf("ws slot not released after client cancel: open=%d", snap.WS.Open)
+	}
+	if snap.RPC.Healthy != 2 || snap.ABCI.HealthyBackends != 2 {
 		t.Fatalf("client cancel drained healthy RPC backends: rpc.healthy=%d abci.healthy=%d", snap.RPC.Healthy, snap.ABCI.HealthyBackends)
 	}
 }
@@ -791,7 +796,7 @@ func TestWebSocketPostHandshakeFrameRateLimit(t *testing.T) {
 		t.Fatal("timed out waiting for close 1008")
 	}
 
-	// 1) Text frame flood past burst=5 closes with 1008 Policy Violation.
+	// 1) Text frames above burst=5 close with 1008 Policy Violation.
 	c1, resp1 := dialGuard(t, rpcAddr, "rpc.example.com", "192.0.2.61")
 	if resp1.StatusCode != 101 {
 		t.Fatalf("ws upgrade: %d", resp1.StatusCode)
@@ -802,7 +807,7 @@ func TestWebSocketPostHandshakeFrameRateLimit(t *testing.T) {
 	expectClose1008(c1)
 	c1.conn.Close()
 
-	// 2) Ping frame flood past burst=5 also closes with 1008 Policy Violation.
+	// 2) Ping frames above burst=5 also close with 1008 Policy Violation.
 	c2, resp2 := dialGuard(t, rpcAddr, "rpc.example.com", "192.0.2.62")
 	if resp2.StatusCode != 101 {
 		t.Fatalf("ws upgrade: %d", resp2.StatusCode)
@@ -823,14 +828,14 @@ func TestWebSocketPostHandshakeFrameRateLimit(t *testing.T) {
 	}
 }
 
-func TestWebSocketApplicationIdleTimeoutRejectsPingOnlyPinning(t *testing.T) {
+func TestWebSocketApplicationIdleTimeout(t *testing.T) {
 	rpc := newFakeRPC(t)
 	g, rpcAddr, _ := startGuard(t, testConfig(t, []string{rpc.srv.URL}, nil))
 	g.wsIdle = 120 * time.Millisecond
 	g.wsAppIdle = 220 * time.Millisecond
 
-	// Client A answers pings and sends pings, but never sends/receives any
-	// application frame -> MUST be closed after wsAppIdle and release its slot!
+	// Client A sends only control frames (Ping/Pong) with no application frames
+	// and is closed with 1008 once wsAppIdle elapses.
 	cIdle, resp := dialGuard(t, rpcAddr, "rpc.example.com", "192.0.2.71")
 	if resp.StatusCode != 101 {
 		t.Fatalf("ws upgrade: %d", resp.StatusCode)
@@ -866,7 +871,7 @@ func TestWebSocketApplicationIdleTimeoutRejectsPingOnlyPinning(t *testing.T) {
 		}
 	}()
 
-	// Actively send client pings every 50ms to try to pin the slot via Ping/Pong.
+	// Send periodic client pings every 50ms while sending no application frames.
 	stopPing := make(chan struct{})
 	go func() {
 		tk := time.NewTicker(50 * time.Millisecond)
@@ -885,11 +890,11 @@ func TestWebSocketApplicationIdleTimeoutRejectsPingOnlyPinning(t *testing.T) {
 	case code := <-closedCh:
 		close(stopPing)
 		if code != closePolicyViolation {
-			t.Fatalf("ping-only idle client close code=%d, want %d", code, closePolicyViolation)
+			t.Fatalf("idle client close code=%d, want %d", code, closePolicyViolation)
 		}
 	case <-time.After(2 * time.Second):
 		close(stopPing)
-		t.Fatal("ping-only client pinned WS slot past wsAppIdle")
+		t.Fatal("idle client was not closed after wsAppIdle")
 	}
 
 	cIdle.conn.Close()
@@ -1121,7 +1126,7 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 	}
 }
 
-func TestDeclaredContentLengthHeaderOnlyDoesNotExhaustBodyBudget(t *testing.T) {
+func TestBodyBudgetCountsReceivedBytesOnly(t *testing.T) {
 	rpc := newFakeRPC(t)
 	raw, _ := json.Marshal(Config{
 		RPCBackends:          []BackendEntry{{Name: "rpc0", URL: rpc.srv.URL, HealthURL: rpc.srv.URL + "/health"}},
@@ -1133,8 +1138,8 @@ func TestDeclaredContentLengthHeaderOnlyDoesNotExhaustBodyBudget(t *testing.T) {
 	}
 	g, rpcAddr, _ := startGuard(t, cfg)
 
-	// Open 64 header-only POSTs declaring Content-Length: 4194304 (64 * 4 MiB = 256 MiB)
-	// without sending any body bytes.
+	// Open POST connections declaring Content-Length without sending body bytes;
+	// the byte budget accounts only for bytes actually received.
 	conns := make([]net.Conn, 0, 64)
 	defer func() {
 		for _, c := range conns {
@@ -1151,12 +1156,10 @@ func TestDeclaredContentLengthHeaderOnlyDoesNotExhaustBodyBudget(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 
-	// Zero actual body bytes have been sent, so budget usage must still be 0.
 	if used := g.Snapshot().BodyBudget.InFlightBytes; used != 0 {
-		t.Fatalf("header-only POSTs reserved %d bytes before body bytes arrived", used)
+		t.Fatalf("expected 0 in-flight bytes before body data arrives, got %d", used)
 	}
 
-	// A small normal POST MUST still succeed with 200!
 	resp, err := http.Post("http://"+rpcAddr+"/", "application/json",
 		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"status"}`))
 	if err != nil {
@@ -1164,7 +1167,7 @@ func TestDeclaredContentLengthHeaderOnlyDoesNotExhaustBodyBudget(t *testing.T) {
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("small POST failed while 64 header-only 4MiB POSTs open: got %d, want 200", resp.StatusCode)
+		t.Fatalf("small POST failed: got %d, want 200", resp.StatusCode)
 	}
 }
 
