@@ -1242,7 +1242,7 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		isABCI, isCompute, invalidABCI, contract := inspectLCDABCI(rawPath, r.URL.RawQuery, r.Header.Get("Content-Type"), body)
+		isABCI, isCompute, invalidABCI, contracts := inspectLCDABCI(rawPath, r.URL.RawQuery, r.Header.Get("Content-Type"), body)
 		if invalidABCI {
 			h.guard.lcdBlocked.Add(1)
 			h.guard.countBlock(reasonParse, "lcd")
@@ -1250,7 +1250,7 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isCompute {
-			ps.computeGate.ServeCompute(w, r, body, contract)
+			ps.computeGate.ServeComputeMany(w, r, body, contracts)
 			return
 		}
 		if isABCI {

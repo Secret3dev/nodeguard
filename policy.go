@@ -35,6 +35,7 @@ const (
 	lcdABCIQueryPath             = "/cosmos/base/tendermint/v1beta1/abci_query"
 	grpcWebABCIQuery             = "/cosmos.base.tendermint.v1beta1.service/abciquery"
 	grpcWebTxsEvent              = "/cosmos.tx.v1beta1.service/gettxsevent"
+	grpcWebPacketAcks            = "/ibc.core.channel.v1.query/packetacknowledgements"
 	grpcWebFlagTrailr            = 0x80
 	grpcWebFlagCompr             = 0x01
 )
@@ -518,21 +519,22 @@ func rawObjectHasABCIMethod(raw json.RawMessage) bool {
 	return false
 }
 
-// syntheticBucketIfAll returns the synthetic listing bucket key only when every
-// matched compute path maps to a synthetic bucket; otherwise it returns "" so
-// callers extract and charge real contract addresses from data payloads.
-func syntheticBucketIfAll(paths []string) string {
-	bucket := ""
+// collectSyntheticBuckets returns all distinct synthetic listing bucket keys
+// matched across compute path candidates and reports whether any candidate is a
+// non-listing compute path (e.g. QuerySecretContract).
+func collectSyntheticBuckets(paths []string) (buckets []string, hasNonListing bool) {
+	seen := map[string]bool{}
 	for _, p := range paths {
-		b := computeSyntheticBucket(p)
-		if b == "" {
-			return ""
-		}
-		if bucket == "" {
-			bucket = b
+		if b := computeSyntheticBucket(p); b != "" {
+			if !seen[b] {
+				seen[b] = true
+				buckets = append(buckets, b)
+			}
+		} else {
+			hasNonListing = true
 		}
 	}
-	return bucket
+	return buckets, hasNonListing
 }
 
 func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
@@ -558,7 +560,8 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 		}
 		return
 	}
-	bucket := syntheticBucketIfAll(computePaths)
+	buckets, hasNonListing := collectSyntheticBuckets(computePaths)
+	v.ComputeContracts = append(v.ComputeContracts, buckets...)
 	for _, rawData := range dataVals {
 		b, ok := decodeABCIData(rawData, true)
 		if !ok {
@@ -576,12 +579,9 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 			}
 			return
 		}
-		if bucket == "" && c != "" {
+		if hasNonListing && c != "" {
 			v.ComputeContracts = append(v.ComputeContracts, c)
 		}
-	}
-	if bucket != "" {
-		v.ComputeContracts = append(v.ComputeContracts, bucket)
 	}
 }
 
@@ -1148,7 +1148,6 @@ var nonPaginatedGRPCWebPaths = map[string]bool{
 	"/cosmos.tx.v1beta1.service/txencodeamino":               true,
 	"/ibc.core.channel.v1.query/unreceivedpackets":           true,
 	"/ibc.core.channel.v1.query/unreceivedacks":              true,
-	"/ibc.core.channel.v1.query/packetacknowledgements":      true,
 	"/secret.compute.v1beta1.query/querysecretcontract":      true,
 	"/secret.compute.v1beta1.query/batchquerysecretcontract": true,
 	"/cosmwasm.wasm.v1.query/smartcontractstate":             true,
@@ -1288,6 +1287,9 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 			if f.wire != 2 || len(f.bytes) == 0 {
 				continue
 			}
+			if clean == grpcWebPacketAcks && f.num == 4 {
+				continue
+			}
 			sub, nonCanonical, ok := pbFieldsCompat(f.bytes)
 			if !ok {
 				continue
@@ -1407,7 +1409,8 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 		return isABCI, isCompute, invalid, contracts
 	}
 	isCompute = true
-	bucket := syntheticBucketIfAll(computePaths)
+	buckets, hasNonListing := collectSyntheticBuckets(computePaths)
+	contracts = append(contracts, buckets...)
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	for _, raw := range dataRaws {
 		b, ok := decodeABCIData(raw, true)
@@ -1418,20 +1421,17 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 		if !ok {
 			return true, true, true, nil
 		}
-		if bucket == "" && c != "" {
+		if hasNonListing && c != "" {
 			contracts = append(contracts, c)
 		}
-	}
-	if bucket != "" {
-		contracts = append(contracts, bucket)
 	}
 	return isABCI, isCompute, invalid, contracts
 }
 
 // inspectLCDABCI determines whether an LCD request targets REST abci_query or
 // gRPC-Web ABCIQuery, whether the inner path targets a compute query, and any
-// contract address extracted from its data payload.
-func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI, isCompute, invalid bool, contract string) {
+// contract addresses or synthetic bucket keys extracted from its parameters.
+func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI, isCompute, invalid bool, contracts []string) {
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	switch clean {
 	case lcdABCIQueryPath:
@@ -1443,36 +1443,34 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 			}
 		}
 		if len(computePaths) == 0 {
-			return true, false, false, ""
+			return true, false, false, nil
 		}
 		isCompute = true
-		bucket := syntheticBucketIfAll(computePaths)
+		buckets, hasNonListing := collectSyntheticBuckets(computePaths)
+		contracts = append(contracts, buckets...)
 		for _, d := range valuesFold(query, "data") {
 			b, ok := decodeABCIData(d, false)
 			if !ok {
-				return true, true, true, ""
+				return true, true, true, nil
 			}
 			c, ok := extractContractFromProtobuf(b)
 			if !ok {
-				return true, true, true, ""
+				return true, true, true, nil
 			}
-			if c != "" {
-				contract = c
+			if hasNonListing && c != "" {
+				contracts = append(contracts, c)
 			}
 		}
-		if bucket != "" {
-			contract = bucket
-		}
-		return true, true, false, contract
+		return true, true, false, contracts
 	case grpcWebABCIQuery:
 		msgs, why := grpcWebMessages(contentType, body)
 		if why != allow {
-			return true, false, true, ""
+			return true, false, true, nil
 		}
 		for _, m := range msgs {
 			fields, ok := pbFields(m)
 			if !ok {
-				return true, false, true, ""
+				return true, false, true, nil
 			}
 			var lastPath string
 			var lastData []byte
@@ -1489,18 +1487,18 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 				bucket := computeSyntheticBucket(lastPath)
 				c, ok := extractContractFromProtobuf(lastData)
 				if !ok {
-					return true, true, true, ""
+					return true, true, true, nil
 				}
 				if bucket != "" {
-					contract = bucket
+					contracts = append(contracts, bucket)
 				} else if c != "" {
-					contract = c
+					contracts = append(contracts, c)
 				}
 			}
 		}
-		return true, isCompute, false, contract
+		return true, isCompute, false, contracts
 	}
-	return false, false, false, ""
+	return false, false, false, nil
 }
 
 func isFormContentType(ct string) bool {

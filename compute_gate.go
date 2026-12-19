@@ -863,9 +863,18 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 // before acquiring a per-node backend slot, with dial-error failover across
 // healthy peers.
 func (cg *ComputeGate) ServeCompute(w http.ResponseWriter, r *http.Request, body []byte, contract string) {
+	if contract == "" {
+		cg.ServeComputeMany(w, r, body, nil)
+		return
+	}
+	cg.ServeComputeMany(w, r, body, []string{contract})
+}
+
+// ServeComputeMany handles a compute query with one or more contract/bucket keys.
+func (cg *ComputeGate) ServeComputeMany(w http.ResponseWriter, r *http.Request, body []byte, contracts []string) {
 	pc := cg.getConfig()
-	if contract != "" && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
-		releaseContract, ok := cg.contracts.acquire(contract, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
+	if len(contracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
+		releaseContract, ok := cg.contracts.acquireMany(contracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
 		if !ok {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "per-contract compute limit exceeded, retry", http.StatusTooManyRequests)

@@ -307,12 +307,26 @@ func TestComputeListingSyntheticBuckets(t *testing.T) {
 		}
 	}
 
-	// Mixed PATH=/Codes + path=/QuerySecretContract must still charge the real contract address.
+	// Mixed PATH/path in BOTH directions must charge every applicable bucket and real contract.
+	hasAll := func(got []string, wants ...string) bool {
+		set := map[string]bool{}
+		for _, g := range got {
+			set[g] = true
+		}
+		for _, w := range wants {
+			if !set[w] {
+				return false
+			}
+		}
+		return true
+	}
+
 	realContract := "secret1examplecontractreal000000000000000001"
 	pbData := pbString(1, realContract)
 	hexData := hex.EncodeToString(pbData)
 	b64Data := base64.StdEncoding.EncodeToString(pbData)
 
+	// Direction 1: PATH=/Codes + path=/QuerySecretContract + data -> charges both synthetic bucket and real contract.
 	rpcReq, _ := http.NewRequest(http.MethodGet,
 		fmt.Sprintf("http://127.0.0.1/abci_query?PATH=%s&path=%s&data=0x%s",
 			url.QueryEscape(`"/secret.compute.v1beta1.Query/Codes"`),
@@ -320,23 +334,48 @@ func TestComputeListingSyntheticBuckets(t *testing.T) {
 			hexData),
 		nil)
 	isABCI, isCompute, inv, contracts := inspectRPCABCI(rpcReq, nil, nil)
-	if !isABCI || !isCompute || inv || len(contracts) != 1 || contracts[0] != realContract {
-		t.Fatalf("inspectRPCABCI mixed PATH/path = (%v,%v,%v,%v), want contract %q", isABCI, isCompute, inv, contracts, realContract)
+	if !isABCI || !isCompute || inv || !hasAll(contracts, syntheticComputeCodesBucket, realContract) {
+		t.Fatalf("inspectRPCABCI mixed PATH/path = (%v,%v,%v,%v), want both %q and %q", isABCI, isCompute, inv, contracts, syntheticComputeCodesBucket, realContract)
 	}
 
 	lcdQuery := fmt.Sprintf("PATH=%s&path=%s&data=%s",
 		url.QueryEscape("/secret.compute.v1beta1.Query/Codes"),
 		url.QueryEscape("/secret.compute.v1beta1.Query/QuerySecretContract"),
 		url.QueryEscape(b64Data))
-	isABCI, isCompute, inv, contract := inspectLCDABCI(lcdABCIQueryPath, lcdQuery, "", nil)
-	if !isABCI || !isCompute || inv || contract != realContract {
-		t.Fatalf("inspectLCDABCI mixed PATH/path = (%v,%v,%v,%q), want contract %q", isABCI, isCompute, inv, contract, realContract)
+	isABCI, isCompute, inv, contracts = inspectLCDABCI(lcdABCIQueryPath, lcdQuery, "", nil)
+	if !isABCI || !isCompute || inv || !hasAll(contracts, syntheticComputeCodesBucket, realContract) {
+		t.Fatalf("inspectLCDABCI mixed PATH/path = (%v,%v,%v,%v), want both %q and %q", isABCI, isCompute, inv, contracts, syntheticComputeCodesBucket, realContract)
 	}
 
 	jsonBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"PATH":"/secret.compute.v1beta1.Query/Codes","path":"/secret.compute.v1beta1.Query/QuerySecretContract","data":"%s"}}`, hexData)
 	v := CheckJSONRPC([]byte(jsonBody))
-	if !v.HasComputeABCI || len(v.ComputeContracts) != 1 || v.ComputeContracts[0] != realContract {
-		t.Fatalf("CheckJSONRPC mixed PATH/path contracts = %v, want [%q]", v.ComputeContracts, realContract)
+	if !v.HasComputeABCI || !hasAll(v.ComputeContracts, syntheticComputeCodesBucket, realContract) {
+		t.Fatalf("CheckJSONRPC mixed PATH/path contracts = %v, want both %q and %q", v.ComputeContracts, syntheticComputeCodesBucket, realContract)
+	}
+
+	// Direction 2: path=/Codes + PATH=/QuerySecretContract with no data -> still charges synthetic bucket.
+	rpcReqRev, _ := http.NewRequest(http.MethodGet,
+		fmt.Sprintf("http://127.0.0.1/abci_query?path=%s&PATH=%s",
+			url.QueryEscape(`"/secret.compute.v1beta1.Query/Codes"`),
+			url.QueryEscape(`"/secret.compute.v1beta1.Query/QuerySecretContract"`)),
+		nil)
+	isABCI, isCompute, inv, contracts = inspectRPCABCI(rpcReqRev, nil, nil)
+	if !isABCI || !isCompute || inv || !hasAll(contracts, syntheticComputeCodesBucket) {
+		t.Fatalf("inspectRPCABCI reverse path/PATH = (%v,%v,%v,%v), want %q", isABCI, isCompute, inv, contracts, syntheticComputeCodesBucket)
+	}
+
+	lcdQueryRev := fmt.Sprintf("path=%s&PATH=%s",
+		url.QueryEscape("/secret.compute.v1beta1.Query/Codes"),
+		url.QueryEscape("/secret.compute.v1beta1.Query/QuerySecretContract"))
+	isABCI, isCompute, inv, contracts = inspectLCDABCI(lcdABCIQueryPath, lcdQueryRev, "", nil)
+	if !isABCI || !isCompute || inv || !hasAll(contracts, syntheticComputeCodesBucket) {
+		t.Fatalf("inspectLCDABCI reverse path/PATH = (%v,%v,%v,%v), want %q", isABCI, isCompute, inv, contracts, syntheticComputeCodesBucket)
+	}
+
+	jsonBodyRev := `{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":"/secret.compute.v1beta1.Query/Codes","PATH":"/secret.compute.v1beta1.Query/QuerySecretContract"}}`
+	vRev := CheckJSONRPC([]byte(jsonBodyRev))
+	if !vRev.HasComputeABCI || !hasAll(vRev.ComputeContracts, syntheticComputeCodesBucket) {
+		t.Fatalf("CheckJSONRPC reverse path/PATH contracts = %v, want %q", vRev.ComputeContracts, syntheticComputeCodesBucket)
 	}
 }
 
