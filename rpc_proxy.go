@@ -28,33 +28,53 @@ import (
 )
 
 const (
-	maxABCIResponseBytes = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
-	bodyReadChunkBytes   = 32 << 10
+	maxABCIResponseBytes      = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
+	bodyReadChunkBytes        = 32 << 10
+	maxPerIPInflightBodyBytes = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies
 )
 
-// bodyByteBudget bounds total in-flight HTTP request-body bytes across all
-// RPC and LCD requests so slow multi-MiB body floods cannot exhaust memory.
+func perIPBodyLimit(globalLimit int64) int64 {
+	p := globalLimit / 4
+	if p > maxPerIPInflightBodyBytes {
+		p = maxPerIPInflightBodyBytes
+	}
+	if p < 1 {
+		p = 1
+	}
+	if p > globalLimit {
+		p = globalLimit
+	}
+	return p
+}
+
+// bodyByteBudget bounds total and per-IP in-flight HTTP request-body bytes
+// across RPC and LCD handlers, accounting incrementally as bytes are read.
 type bodyByteBudget struct {
 	mu          sync.Mutex
 	used        int64
+	perIP       map[string]int64
 	rejected503 atomic.Uint64
 }
 
-func (b *bodyByteBudget) tryAcquire(n, limit int64) bool {
+func (b *bodyByteBudget) tryAcquire(ip string, n, globalLimit, ipLimit int64) bool {
 	if n <= 0 {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.used+n > limit {
+	if b.perIP == nil {
+		b.perIP = map[string]int64{}
+	}
+	if b.used+n > globalLimit || b.perIP[ip]+n > ipLimit {
 		b.rejected503.Add(1)
 		return false
 	}
 	b.used += n
+	b.perIP[ip] += n
 	return true
 }
 
-func (b *bodyByteBudget) release(n int64) {
+func (b *bodyByteBudget) release(ip string, n int64) {
 	if n <= 0 {
 		return
 	}
@@ -62,6 +82,11 @@ func (b *bodyByteBudget) release(n int64) {
 	b.used -= n
 	if b.used < 0 {
 		b.used = 0
+	}
+	if cur := b.perIP[ip] - n; cur <= 0 {
+		delete(b.perIP, ip)
+	} else {
+		b.perIP[ip] = cur
 	}
 	b.mu.Unlock()
 }
@@ -786,9 +811,10 @@ func writeLCDError(w http.ResponseWriter, status int, msg string) {
 	_, _ = w.Write(append(b, '\n'))
 }
 
-// readBoundedBody reads r.Body up to maxBodyBytes while enforcing the global
-// in-flight body byte budget. Callers MUST invoke the returned release func
-// once finished with the body slice.
+// readBoundedBody reads r.Body up to maxBodyBytes while charging the global
+// and per-IP in-flight body byte budgets incrementally as bytes are actually
+// received. Callers MUST invoke the returned release func once finished with
+// the body slice.
 func (g *Guard) readBoundedBody(r *http.Request) ([]byte, func(), int) {
 	noop := func() {}
 	if r.ContentLength > maxBodyBytes {
@@ -802,31 +828,13 @@ func (g *Guard) readBoundedBody(r *http.Request) ([]byte, func(), int) {
 	if limit <= 0 {
 		limit = defaultMaxInflightBodyBytes
 	}
+	ipLimit := perIPBodyLimit(limit)
 
-	var held int64
-	if r.ContentLength > 0 {
-		if !g.bodyBudget.tryAcquire(r.ContentLength, limit) {
-			return nil, noop, http.StatusServiceUnavailable
-		}
-		held = r.ContentLength
-	}
-
-	releaseHeld := func(n int64) {
-		g.bodyBudget.release(n)
-	}
-
-	initCap := 0
-	if r.ContentLength > 0 {
-		if r.ContentLength < 64<<10 {
-			initCap = int(r.ContentLength)
-		} else {
-			initCap = 64 << 10
-		}
-	}
-	var out []byte
-	if initCap > 0 {
-		out = make([]byte, 0, initCap)
-	}
+	var (
+		ip   string
+		held int64
+		out  []byte
+	)
 
 	var chunk [bodyReadChunkBytes]byte
 	lr := io.LimitReader(r.Body, maxBodyBytes+1)
@@ -834,41 +842,37 @@ func (g *Guard) readBoundedBody(r *http.Request) ([]byte, func(), int) {
 		n, err := lr.Read(chunk[:])
 		if n > 0 {
 			if len(out)+n > maxBodyBytes {
-				releaseHeld(held)
+				g.bodyBudget.release(ip, held)
 				return nil, noop, http.StatusRequestEntityTooLarge
 			}
-			need := int64(len(out) + n)
-			if need > held {
-				delta := need - held
-				if !g.bodyBudget.tryAcquire(delta, limit) {
-					releaseHeld(held)
-					return nil, noop, http.StatusServiceUnavailable
-				}
-				held += delta
+			if ip == "" {
+				ip = g.clientIP(r)
 			}
+			if !g.bodyBudget.tryAcquire(ip, int64(n), limit, ipLimit) {
+				g.bodyBudget.release(ip, held)
+				return nil, noop, http.StatusServiceUnavailable
+			}
+			held += int64(n)
 			out = append(out, chunk[:n]...)
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			releaseHeld(held)
+			g.bodyBudget.release(ip, held)
 			return nil, noop, http.StatusBadRequest
 		}
 	}
 
-	if actual := int64(len(out)); held > actual {
-		releaseHeld(held - actual)
-		held = actual
-	}
 	if held == 0 {
 		return out, noop, 0
 	}
 	var once sync.Once
+	finalIP := ip
 	finalHeld := held
 	return out, func() {
 		once.Do(func() {
-			g.bodyBudget.release(finalHeld)
+			g.bodyBudget.release(finalIP, finalHeld)
 		})
 	}, 0
 }

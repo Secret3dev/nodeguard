@@ -186,7 +186,7 @@ type wsSlots struct {
 	total   int
 }
 
-func (s *wsSlots) acquire(pool, ip string, perIP, poolMax, globalMax int) bool {
+func (s *wsSlots) acquire(pool, ip string, perIP, poolMax, globalMax int, reserves map[string]int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.perIP == nil {
@@ -196,6 +196,18 @@ func (s *wsSlots) acquire(pool, ip string, perIP, poolMax, globalMax int) bool {
 		s.perPool = map[string]int{}
 	}
 	if s.total >= globalMax || s.perPool[pool] >= poolMax || s.perIP[ip] >= perIP {
+		return false
+	}
+	neededForOthers := 0
+	for other, floor := range reserves {
+		if other == pool || floor <= 0 {
+			continue
+		}
+		if cur := s.perPool[other]; cur < floor {
+			neededForOthers += floor - cur
+		}
+	}
+	if s.total+1+neededForOthers > globalMax {
 		return false
 	}
 	s.perIP[ip]++
@@ -274,7 +286,7 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	if perIP > poolMax {
 		perIP = poolMax
 	}
-	if !g.ws.acquire(p.name, ip, perIP, poolMax, cfg.wsMax) {
+	if !g.ws.acquire(p.name, ip, perIP, poolMax, cfg.wsMax, cfg.wsPoolReserves) {
 		g.wsRefused.Add(1)
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "too many websocket connections", http.StatusTooManyRequests)
@@ -378,6 +390,9 @@ func (g *Guard) dialWebSocket(r *http.Request, p *parsedPool, key string) (net.C
 	backends := g.pickRPCBackends(p, 3)
 	var lastErr error = errors.New("no healthy backend")
 	for _, b := range backends {
+		if r.Context().Err() != nil {
+			return nil, nil, nil, "", r.Context().Err()
+		}
 		addr := backendHostPort(b)
 		dialCtx, dialCancel := context.WithTimeout(r.Context(), g.dialTimeout)
 		var conn net.Conn
@@ -397,14 +412,20 @@ func (g *Guard) dialWebSocket(r *http.Request, p *parsedPool, key string) (net.C
 					}
 				}
 			} else {
-				dialer := &net.Dialer{Timeout: g.dialTimeout}
-				conn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: b.Hostname()})
+				tlsDialer := &tls.Dialer{
+					NetDialer: &net.Dialer{Timeout: g.dialTimeout},
+					Config:    &tls.Config{ServerName: b.Hostname()},
+				}
+				conn, err = tlsDialer.DialContext(dialCtx, "tcp", addr)
 			}
 		} else {
 			conn, err = g.dial(dialCtx, "tcp", addr)
 		}
 		dialCancel()
 		if err != nil {
+			if r.Context().Err() != nil {
+				return nil, nil, nil, "", r.Context().Err()
+			}
 			lastErr = err
 			if isDialError(err) {
 				g.markRPCDialFailed(b.String())

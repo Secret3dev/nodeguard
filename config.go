@@ -218,11 +218,12 @@ type settings struct {
 	rpcBackends []*parsedBackend
 	lcdBackends []*parsedBackend
 
-	defaultPool   *parsedPool
-	pools         map[string]*parsedPool
-	hosts         map[string]*parsedPool
-	exemptWSPerIP map[string]bool
-	hostWSPerIP   map[string]int
+	defaultPool    *parsedPool
+	pools          map[string]*parsedPool
+	hosts          map[string]*parsedPool
+	exemptWSPerIP  map[string]bool
+	hostWSPerIP    map[string]int
+	wsPoolReserves map[string]int
 
 	trustedNets []*net.IPNet
 
@@ -772,7 +773,8 @@ func ParseConfig(data []byte) (*settings, error) {
 		}
 	}
 
-	// Compute effective per-pool WS quotas so one pool cannot starve another.
+	// Compute per-pool WS quotas and guaranteed minimum floors so no subset of
+	// pools can consume all global WS slots.
 	var rpcPools []*parsedPool
 	if s.defaultPool != nil {
 		s.defaultPool.effectiveWSMax = s.wsMax
@@ -792,29 +794,37 @@ func ParseConfig(data []byte) (*settings, error) {
 	}
 	if len(rpcPools) > 1 {
 		baseReserve := s.wsMax / (2 * len(rpcPools))
-		if baseReserve < 1 {
+		if baseReserve < 1 && s.wsMax >= len(rpcPools) {
 			baseReserve = 1
 		}
-		for _, pp := range rpcPools {
-			if pp.wsMax > 0 {
-				continue
+		if baseReserve > 0 {
+			s.wsPoolReserves = make(map[string]int, len(rpcPools))
+			for _, pp := range rpcPools {
+				r := baseReserve
+				if pp.wsMax > 0 && pp.wsMax < r {
+					r = pp.wsMax
+				}
+				if r > 0 {
+					s.wsPoolReserves[pp.name] = r
+				}
 			}
-			reserve := 0
-			for _, other := range rpcPools {
-				if other == pp {
+			for _, pp := range rpcPools {
+				if pp.wsMax > 0 {
 					continue
 				}
-				r := baseReserve
-				if other.wsMax > 0 && other.wsMax < r {
-					r = other.wsMax
+				reserve := 0
+				for _, other := range rpcPools {
+					if other == pp {
+						continue
+					}
+					reserve += s.wsPoolReserves[other.name]
 				}
-				reserve += r
+				eff := s.wsMax - reserve
+				if eff < 1 {
+					eff = 1
+				}
+				pp.effectiveWSMax = eff
 			}
-			eff := s.wsMax - reserve
-			if eff < 1 {
-				eff = 1
-			}
-			pp.effectiveWSMax = eff
 		}
 	}
 

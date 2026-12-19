@@ -621,6 +621,26 @@ func overLimit(vals []string, max int) bool {
 	return false
 }
 
+func hasBracketQueryKey(rawQuery string, parsed url.Values) bool {
+	for k := range parsed {
+		if strings.ContainsAny(k, "[]") || strings.ContainsAny(decodeRepeated(k), "[]") {
+			return true
+		}
+	}
+	if rawQuery != "" {
+		for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+			key := part
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				key = part[:eq]
+			}
+			if strings.ContainsAny(key, "[]") || strings.ContainsAny(decodeRepeated(key), "[]") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 	clean := strings.ToLower(path.Clean("/" + u.Path))
 	if clean == grpcWebABCIQuery || clean == grpcWebTxsEvent {
@@ -630,6 +650,9 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 		return allow
 	}
 	query, _ := url.ParseQuery(u.RawQuery)
+	if hasBracketQueryKey(u.RawQuery, query) {
+		return reasonParse
+	}
 	reading := method == http.MethodGet || method == http.MethodHead
 	if !reading {
 		return allow
