@@ -23,35 +23,43 @@ import (
 )
 
 const (
-	lcdPageLimitMax   = 500
-	txsPageLimitMax   = 100
-	boundedPageMax    = 10000
-	maxJSONRPCBatch   = 64
-	txsPath           = "/cosmos/tx/v1beta1/txs"
-	lcdABCIQueryPath  = "/cosmos/base/tendermint/v1beta1/abci_query"
-	grpcWebABCIQuery  = "/cosmos.base.tendermint.v1beta1.service/abciquery"
-	grpcWebTxsEvent   = "/cosmos.tx.v1beta1.service/gettxsevent"
-	grpcWebFlagTrailr = 0x80
-	grpcWebFlagCompr  = 0x01
+	lcdPageLimitMax              = 500
+	txsPageLimitMax              = 100
+	boundedPageMax               = 10000
+	pageOffsetMax                = 10000
+	maxJSONRPCBatch              = 64
+	maxSubscribeQueryLen         = 512
+	maxSubscribePredicates       = 8
+	maxWSSubscriptionsPerSession = 5
+	txsPath                      = "/cosmos/tx/v1beta1/txs"
+	lcdABCIQueryPath             = "/cosmos/base/tendermint/v1beta1/abci_query"
+	grpcWebABCIQuery             = "/cosmos.base.tendermint.v1beta1.service/abciquery"
+	grpcWebTxsEvent              = "/cosmos.tx.v1beta1.service/gettxsevent"
+	grpcWebPacketAcks            = "/ibc.core.channel.v1.query/packetacknowledgements"
+	grpcWebFlagTrailr            = 0x80
+	grpcWebFlagCompr             = 0x01
 )
 
 type Reason string
 
 const (
-	allow            Reason = ""
-	reasonMethod     Reason = "method not served on public RPC"
-	reasonSubspace   Reason = "abci_query store subspace scans are not served"
-	reasonUnbounded  Reason = "tx and block searches need a bounded query (an exact match, no ranges, EXISTS or CONTAINS)"
-	reasonPageLimit  Reason = "pagination limit too large"
-	reasonParse      Reason = "request could not be parsed"
-	reasonNeedsBody  Reason = "request must pass the body check"
-	reasonWebSocket  Reason = "websocket must use the guarded route"
-	reasonCompressed Reason = "compressed gRPC-Web messages are not accepted"
+	allow              Reason = ""
+	reasonMethod       Reason = "method not served on public RPC"
+	reasonSubspace     Reason = "abci_query store subspace scans are not served"
+	reasonUnbounded    Reason = "tx and block searches need a bounded query (an exact match, no ranges, EXISTS or CONTAINS)"
+	reasonSubscribe    Reason = "subscribe query must be bounded (<= 512 bytes, <= 8 exact predicates, no ranges, EXISTS or CONTAINS)"
+	reasonSubscribeCap Reason = "too many active subscriptions on websocket session"
+	reasonBatchABCI    Reason = "batch requests may include at most one non-compute abci_query"
+	reasonPageLimit    Reason = "pagination limit too large"
+	reasonParse        Reason = "request could not be parsed"
+	reasonNeedsBody    Reason = "request must pass the body check"
+	reasonWebSocket    Reason = "websocket must use the guarded route"
+	reasonCompressed   Reason = "compressed gRPC-Web messages are not accepted"
 )
 
 func (r Reason) Status() int {
 	switch r {
-	case reasonPageLimit, reasonParse:
+	case reasonPageLimit, reasonParse, reasonCompressed, reasonBatchABCI:
 		return http.StatusBadRequest
 	}
 	return http.StatusForbidden
@@ -78,6 +86,7 @@ var argNames = map[string][]string{
 	"abci_query":   {"path", "data", "height", "prove"},
 	"tx_search":    {"query", "prove", "page", "per_page", "order_by"},
 	"block_search": {"query", "page", "per_page", "order_by"},
+	"subscribe":    {"query"},
 }
 
 // ---- argument rules --------------------------------------------------------
@@ -169,6 +178,51 @@ func valuesFold(v url.Values, name string) []string {
 	return out
 }
 
+func countQueryPredicates(q string) int {
+	c := strings.ToLower(q)
+	bare := c
+	if strings.Count(c, "'")%2 == 0 {
+		bare = reQuoted.ReplaceAllString(c, "''")
+	}
+	isIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+	}
+	andCount := 0
+	for i := 0; i+3 <= len(bare); i++ {
+		if bare[i:i+3] == "and" {
+			leftOK := i == 0 || !isIdent(bare[i-1])
+			rightOK := i+3 == len(bare) || !isIdent(bare[i+3])
+			if leftOK && rightOK {
+				andCount++
+				i += 2
+			}
+		}
+	}
+	eqCount := strings.Count(bare, "=")
+	preds := andCount + 1
+	if eqCount > preds {
+		preds = eqCount
+	}
+	return preds
+}
+
+func checkSubscribeQuery(q string) Reason {
+	if len(q) > maxSubscribeQueryLen {
+		return reasonSubscribe
+	}
+	dec := decodeRepeated(q)
+	if len(dec) > maxSubscribeQueryLen {
+		return reasonSubscribe
+	}
+	if isUnboundedSearch(q) {
+		return reasonSubscribe
+	}
+	if countQueryPredicates(q) > maxSubscribePredicates || countQueryPredicates(dec) > maxSubscribePredicates {
+		return reasonSubscribe
+	}
+	return allow
+}
+
 func checkMethodArgs(method string, args map[string][]string) Reason {
 	switch method {
 	case "abci_query":
@@ -185,6 +239,16 @@ func checkMethodArgs(method string, args map[string][]string) Reason {
 		for _, q := range qs {
 			if isUnboundedSearch(q) {
 				return reasonUnbounded
+			}
+		}
+	case "subscribe":
+		qs := args["query"]
+		if len(qs) == 0 {
+			return reasonSubscribe
+		}
+		for _, q := range qs {
+			if why := checkSubscribeQuery(q); why != allow {
+				return why
 			}
 		}
 	}
@@ -317,14 +381,69 @@ func checkRPCRequest(req rpcRequest) Reason {
 	return checkMethodArgs(method, args)
 }
 
+type subOpKind uint8
+
+const (
+	subOpSubscribe subOpKind = iota + 1
+	subOpUnsubscribe
+	subOpUnsubscribeAll
+)
+
+type subOp struct {
+	kind  subOpKind
+	query string
+}
+
 type RPCVerdict struct {
 	Reason             Reason
 	IDs                []json.RawMessage
 	Batch              bool
+	TotalReqs          int
 	HasABCIQuery       bool
 	HasComputeABCI     bool
+	HasSubOp           bool
 	ComputeContracts   []string
 	InvalidComputeData bool
+	SubOps             []subOp
+}
+
+func rawObjectHasSubMethod(raw json.RawMessage) bool {
+	low := bytes.ToLower(raw)
+	if !bytes.Contains(low, []byte("subscribe")) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "method") {
+			var m string
+			if json.Unmarshal(val, &m) == nil {
+				switch strings.ToLower(strings.TrimSpace(m)) {
+				case "subscribe", "unsubscribe", "unsubscribe_all":
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func abciDataParams(params json.RawMessage) ([]string, bool) {
@@ -400,19 +519,36 @@ func rawObjectHasABCIMethod(raw json.RawMessage) bool {
 	return false
 }
 
+// collectSyntheticBuckets returns all distinct synthetic listing bucket keys
+// matched across compute path candidates and reports whether any candidate is a
+// non-listing compute path (e.g. QuerySecretContract).
+func collectSyntheticBuckets(paths []string) (buckets []string, hasNonListing bool) {
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if b := computeSyntheticBucket(p); b != "" {
+			if !seen[b] {
+				seen[b] = true
+				buckets = append(buckets, b)
+			}
+		} else {
+			hasNonListing = true
+		}
+	}
+	return buckets, hasNonListing
+}
+
 func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 	args, ok := paramsArgs("abci_query", req.Params)
 	if !ok {
 		return
 	}
-	isCompute := false
+	var computePaths []string
 	for _, p := range args["path"] {
 		if isABCIComputePath(p) {
-			isCompute = true
-			break
+			computePaths = append(computePaths, p)
 		}
 	}
-	if !isCompute {
+	if len(computePaths) == 0 {
 		return
 	}
 	v.HasComputeABCI = true
@@ -424,6 +560,8 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 		}
 		return
 	}
+	buckets, hasNonListing := collectSyntheticBuckets(computePaths)
+	v.ComputeContracts = append(v.ComputeContracts, buckets...)
 	for _, rawData := range dataVals {
 		b, ok := decodeABCIData(rawData, true)
 		if !ok {
@@ -441,7 +579,7 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 			}
 			return
 		}
-		if c != "" {
+		if hasNonListing && c != "" {
 			v.ComputeContracts = append(v.ComputeContracts, c)
 		}
 	}
@@ -456,6 +594,7 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	first := true
 	totalReqs := 0
+	abciCount := 0
 	for {
 		var raw json.RawMessage
 		err := dec.Decode(&raw)
@@ -517,10 +656,31 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 			if why := checkRPCRequest(r); why != allow && v.Reason == allow {
 				v.Reason = why
 			}
-			if strings.ToLower(strings.TrimSpace(r.Method)) == "abci_query" || rawObjectHasABCIMethod(item.raw) {
+			method := strings.ToLower(strings.TrimSpace(r.Method))
+			switch method {
+			case "subscribe":
+				v.HasSubOp = true
+				if args, ok := paramsArgs("subscribe", r.Params); ok && len(args["query"]) > 0 {
+					v.SubOps = append(v.SubOps, subOp{kind: subOpSubscribe, query: strings.TrimSpace(args["query"][0])})
+				}
+			case "unsubscribe", "unsubscribe_all":
+				v.HasSubOp = true
+			default:
+				if rawObjectHasSubMethod(item.raw) {
+					v.HasSubOp = true
+				}
+			}
+			if method == "abci_query" || rawObjectHasABCIMethod(item.raw) {
 				v.HasABCIQuery = true
+				abciCount++
 				inspectJSONRPCABCI(r, &v)
 			}
+		}
+	}
+	v.TotalReqs = totalReqs
+	if abciCount > 1 || (v.HasComputeABCI && (v.Batch || totalReqs > 1)) {
+		if v.Reason == allow {
+			v.Reason = reasonBatchABCI
 		}
 	}
 	return v
@@ -575,16 +735,34 @@ var boundedPagePaths = []*regexp.Regexp{
 	regexp.MustCompile(`^/ibc/apps/transfer/v1/denom_traces$`),
 }
 
+func isBoundedPagePath(p string) bool {
+	for _, re := range boundedPagePaths {
+		if re.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
 func pageLimitMax(p string) int {
 	if p == txsPath {
 		return txsPageLimitMax
 	}
-	for _, re := range boundedPagePaths {
-		if re.MatchString(p) {
-			return boundedPageMax
-		}
+	if isBoundedPagePath(p) {
+		return boundedPageMax
 	}
 	return lcdPageLimitMax
+}
+
+func isCountTotalTrue(vals []string) bool {
+	for _, s := range vals {
+		v := strings.ToLower(strings.TrimSpace(s))
+		if v == "" || v == "false" || v == "0" || v == "f" {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func isStrictDecimalUint(s string) bool {
@@ -642,7 +820,11 @@ func hasBracketQueryKey(rawQuery string, parsed url.Values) bool {
 }
 
 func CheckLCDURI(method string, u *url.URL, body bool) Reason {
-	clean := strings.ToLower(path.Clean("/" + u.Path))
+	rawPath := u.RawPath
+	if rawPath == "" {
+		rawPath = u.Path
+	}
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	if clean == grpcWebABCIQuery || clean == grpcWebTxsEvent {
 		if !body {
 			return reasonNeedsBody
@@ -686,6 +868,14 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 	if overLimit(valuesFold(query, "pagination.limit"), pageLimitMax(clean)) {
 		return reasonPageLimit
 	}
+	if overLimit(valuesFold(query, "pagination.offset"), pageOffsetMax) {
+		return reasonPageLimit
+	}
+	if !isBoundedPagePath(clean) &&
+		(isCountTotalTrue(valuesFold(query, "pagination.count_total")) ||
+			isCountTotalTrue(valuesFold(query, "pagination.countTotal"))) {
+		return reasonPageLimit
+	}
 	return allow
 }
 
@@ -724,16 +914,18 @@ func grpcWebMessages(contentType string, body []byte) ([][]byte, Reason) {
 		}
 		msg := body[5 : 5+n]
 		body = body[5+n:]
-		if flag&grpcWebFlagTrailr != 0 {
-			continue
-		}
 		if flag&grpcWebFlagCompr != 0 {
 			return nil, reasonCompressed
+		}
+		if flag&grpcWebFlagTrailr != 0 {
+			continue
 		}
 		out = append(out, msg)
 	}
 	return out, allow
 }
+
+const pbMaxFieldNum = (1 << 29) - 1
 
 type pbField struct {
 	num   uint64
@@ -751,7 +943,7 @@ func pbFields(b []byte) ([]pbField, bool) {
 		}
 		b = b[n:]
 		f := pbField{num: key >> 3, wire: key & 7}
-		if f.num == 0 {
+		if f.num == 0 || f.num > pbMaxFieldNum {
 			return nil, false
 		}
 		switch f.wire {
@@ -785,9 +977,242 @@ func pbFields(b []byte) ([]pbField, bool) {
 	return out, true
 }
 
+// pbCompatUvarint decodes an unsigned varint up to 10 bytes, flagging
+// nonCanonical when a 10th byte has high bits set (> 1).
+func pbCompatUvarint(b []byte) (val uint64, n int, nonCanonical bool, ok bool) {
+	for shift := uint(0); shift < 64; shift += 7 {
+		if n >= len(b) {
+			return 0, 0, false, false
+		}
+		c := b[n]
+		n++
+		if shift == 63 && c > 1 {
+			nonCanonical = true
+		}
+		val |= uint64(c&0x7F) << shift
+		if c < 0x80 {
+			return val, n, nonCanonical, true
+		}
+	}
+	return 0, 0, false, false
+}
+
+// skipPBGroup iteratively skips a balanced protobuf group (wire types 3 and 4).
+func skipPBGroup(b []byte) ([]byte, bool) {
+	depth := 1
+	for depth > 0 {
+		if len(b) == 0 {
+			return nil, false
+		}
+		key, n, _, ok := pbCompatUvarint(b)
+		if !ok {
+			return nil, false
+		}
+		b = b[n:]
+		switch key & 7 {
+		case 0:
+			_, n, _, ok = pbCompatUvarint(b)
+			if !ok {
+				return nil, false
+			}
+			b = b[n:]
+		case 1:
+			if len(b) < 8 {
+				return nil, false
+			}
+			b = b[8:]
+		case 2:
+			l, n, _, ok := pbCompatUvarint(b)
+			if !ok || l > uint64(len(b)-n) {
+				return nil, false
+			}
+			b = b[n+int(l):]
+		case 3:
+			depth++
+		case 4:
+			depth--
+		case 5:
+			if len(b) < 4 {
+				return nil, false
+			}
+			b = b[4:]
+		default:
+			return nil, false
+		}
+	}
+	return b, true
+}
+
+// pbFieldsCompat decodes embedded protobuf submessages using wire semantics
+// that normalize 32-bit field numbers, skip balanced groups, and decode 10-byte
+// varints while reporting whether any non-canonical encoding appeared.
+func pbFieldsCompat(b []byte) ([]pbField, bool, bool) {
+	var out []pbField
+	nonCanonical := false
+	for len(b) > 0 {
+		key, n, nc, ok := pbCompatUvarint(b)
+		if !ok {
+			return nil, false, false
+		}
+		if nc {
+			nonCanonical = true
+		}
+		b = b[n:]
+		rawNum := key >> 3
+		fieldNum := int32(rawNum)
+		if fieldNum <= 0 {
+			return nil, false, false
+		}
+		if rawNum > pbMaxFieldNum {
+			nonCanonical = true
+		}
+		f := pbField{num: uint64(fieldNum), wire: key & 7}
+		switch f.wire {
+		case 0:
+			v, n, nc, ok := pbCompatUvarint(b)
+			if !ok {
+				return nil, false, false
+			}
+			if nc {
+				nonCanonical = true
+			}
+			f.value, b = v, b[n:]
+		case 1:
+			if len(b) < 8 {
+				return nil, false, false
+			}
+			f.value, b = binary.LittleEndian.Uint64(b[:8]), b[8:]
+		case 2:
+			l, n, nc, ok := pbCompatUvarint(b)
+			if !ok || l > uint64(len(b)-n) {
+				return nil, false, false
+			}
+			if nc {
+				nonCanonical = true
+			}
+			f.bytes, b = b[n:n+int(l)], b[n+int(l):]
+		case 3:
+			rest, ok := skipPBGroup(b)
+			if !ok {
+				return nil, false, false
+			}
+			nonCanonical = true
+			b = rest
+			continue
+		case 5:
+			if len(b) < 4 {
+				return nil, false, false
+			}
+			f.value, b = uint64(binary.LittleEndian.Uint32(b[:4])), b[4:]
+		default:
+			return nil, false, false
+		}
+		out = append(out, f)
+	}
+	return out, nonCanonical, true
+}
+
+var allowedLCDPostPaths = map[string]bool{
+	"/cosmos/tx/v1beta1/txs":          true,
+	"/cosmos/tx/v1beta1/simulate":     true,
+	"/cosmos/tx/v1beta1/encode":       true,
+	"/cosmos/tx/v1beta1/decode":       true,
+	"/cosmos/tx/v1beta1/encode/amino": true,
+	"/cosmos/tx/v1beta1/decode/amino": true,
+}
+
+var boundedGRPCWebPaths = map[string]bool{
+	"/cosmos.bank.v1beta1.query/allbalances":                      true,
+	"/cosmos.bank.v1beta1.query/spendablebalances":                true,
+	"/cosmos.staking.v1beta1.query/validators":                    true,
+	"/cosmos.staking.v1beta1.query/delegatordelegations":          true,
+	"/cosmos.staking.v1beta1.query/delegatorunbondingdelegations": true,
+	"/cosmos.staking.v1beta1.query/redelegations":                 true,
+	"/cosmos.staking.v1beta1.query/delegatorvalidators":           true,
+	"/cosmos.distribution.v1beta1.query/delegationtotalrewards":   true,
+	"/cosmos.distribution.v1beta1.query/delegatorvalidators":      true,
+	"/cosmos.gov.v1beta1.query/proposals":                         true,
+	"/cosmos.gov.v1.query/proposals":                              true,
+	"/ibc.core.channel.v1.query/channels":                         true,
+	"/ibc.core.connection.v1.query/connections":                   true,
+	"/ibc.core.client.v1.query/clientstates":                      true,
+	"/ibc.applications.transfer.v1.query/denomtraces":             true,
+}
+
+var nonPaginatedGRPCWebPaths = map[string]bool{
+	"/cosmos.tx.v1beta1.service/broadcasttx":                 true,
+	"/cosmos.tx.v1beta1.service/simulate":                    true,
+	"/cosmos.tx.v1beta1.service/txdecode":                    true,
+	"/cosmos.tx.v1beta1.service/txencode":                    true,
+	"/cosmos.tx.v1beta1.service/txdecodeamino":               true,
+	"/cosmos.tx.v1beta1.service/txencodeamino":               true,
+	"/ibc.core.channel.v1.query/unreceivedpackets":           true,
+	"/ibc.core.channel.v1.query/unreceivedacks":              true,
+	"/secret.compute.v1beta1.query/querysecretcontract":      true,
+	"/secret.compute.v1beta1.query/batchquerysecretcontract": true,
+	"/cosmwasm.wasm.v1.query/smartcontractstate":             true,
+	"/cosmwasm.wasm.v1.query/rawcontractstate":               true,
+}
+
+func isGRPCWebContentType(ct string) bool {
+	if strings.TrimSpace(ct) == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(mt), "application/grpc-web")
+}
+
+// checkGRPCWebPageRequest enforces PageRequest pagination bounds (limit,
+// offset, count_total) on a decoded protobuf submessage whose fields in 1..5
+// match cosmos.base.query.v1beta1.PageRequest wire types.
+func checkGRPCWebPageRequest(sub []pbField, nonCanonical bool, limitMax uint64, allowCountTotal bool) Reason {
+	if len(sub) == 0 {
+		return allow
+	}
+	hasPageField := false
+	for _, f := range sub {
+		switch f.num {
+		case 1:
+			if f.wire != 2 {
+				return allow
+			}
+			hasPageField = true
+		case 2, 3, 4, 5:
+			if f.wire != 0 {
+				return allow
+			}
+			hasPageField = true
+		}
+	}
+	for _, f := range sub {
+		switch f.num {
+		case 2:
+			if f.value > pageOffsetMax {
+				return reasonPageLimit
+			}
+		case 3:
+			if f.value > limitMax {
+				return reasonPageLimit
+			}
+		case 4:
+			if f.value != 0 && !allowCountTotal {
+				return reasonPageLimit
+			}
+		}
+	}
+	if nonCanonical && hasPageField {
+		return reasonParse
+	}
+	return allow
+}
+
 func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
-	clean := strings.ToLower(path.Clean("/" + rawPath))
-	if clean != grpcWebABCIQuery && clean != grpcWebTxsEvent {
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	isGRPCWeb := isGRPCWebContentType(contentType)
+	if !isGRPCWeb && clean != grpcWebABCIQuery && clean != grpcWebTxsEvent {
 		return allow
 	}
 	msgs, why := grpcWebMessages(contentType, body)
@@ -796,6 +1221,12 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 	}
 	if len(msgs) == 0 {
 		msgs = [][]byte{nil}
+	}
+	limitMax := uint64(lcdPageLimitMax)
+	allowCountTotal := false
+	if boundedGRPCWebPaths[clean] {
+		limitMax = uint64(boundedPageMax)
+		allowCountTotal = true
 	}
 	for _, m := range msgs {
 		fields, ok := pbFields(m)
@@ -810,36 +1241,62 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 			}
 			continue
 		}
-		bounded := false
-		for _, f := range fields {
-			switch {
-			case (f.num == 1 || f.num == 6) && f.wire == 2:
-				q := string(f.bytes)
-				if strings.TrimSpace(q) == "" {
-					continue
-				}
-				bounded = true
-				if isUnboundedSearch(q) {
-					return reasonUnbounded
-				}
-			case f.num == 5 && f.wire == 0:
-				if f.value > txsPageLimitMax {
-					return reasonPageLimit
-				}
-			case f.num == 2 && f.wire == 2:
-				sub, ok := pbFields(f.bytes)
-				if !ok {
-					return reasonParse
-				}
-				for _, s := range sub {
-					if s.num == 3 && s.wire == 0 && s.value > txsPageLimitMax {
+		if clean == grpcWebTxsEvent {
+			bounded := false
+			for _, f := range fields {
+				switch {
+				case (f.num == 1 || f.num == 6) && f.wire == 2:
+					q := string(f.bytes)
+					if strings.TrimSpace(q) == "" {
+						continue
+					}
+					bounded = true
+					if isUnboundedSearch(q) {
+						return reasonUnbounded
+					}
+				case f.num == 5 && f.wire == 0:
+					if f.value > txsPageLimitMax {
 						return reasonPageLimit
+					}
+				case f.num == 2 && f.wire == 2:
+					sub, ok := pbFields(f.bytes)
+					if !ok {
+						return reasonParse
+					}
+					for _, s := range sub {
+						switch {
+						case s.num == 2 && s.wire == 0 && s.value > pageOffsetMax:
+							return reasonPageLimit
+						case s.num == 3 && s.wire == 0 && s.value > txsPageLimitMax:
+							return reasonPageLimit
+						case s.num == 4 && s.wire == 0 && s.value != 0:
+							return reasonPageLimit
+						}
 					}
 				}
 			}
+			if !bounded {
+				return reasonUnbounded
+			}
+			continue
 		}
-		if !bounded {
-			return reasonUnbounded
+		if nonPaginatedGRPCWebPaths[clean] {
+			continue
+		}
+		for _, f := range fields {
+			if f.wire != 2 || len(f.bytes) == 0 {
+				continue
+			}
+			if clean == grpcWebPacketAcks && f.num == 4 {
+				continue
+			}
+			sub, nonCanonical, ok := pbFieldsCompat(f.bytes)
+			if !ok {
+				continue
+			}
+			if why := checkGRPCWebPageRequest(sub, nonCanonical, limitMax, allowCountTotal); why != allow {
+				return why
+			}
 		}
 	}
 	return allow
@@ -940,22 +1397,20 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	query, _ := url.ParseQuery(r.URL.RawQuery)
 	form := bodyForm(r.Method, r.Header.Get("Content-Type"), body)
 	pathRaws := append(valuesFold(query, "path"), valuesFold(form, "path")...)
-	uriCompute := false
+	var computePaths []string
 	for _, raw := range pathRaws {
 		for _, cand := range uriArgCandidates(raw) {
 			if isABCIComputePath(cand) {
-				uriCompute = true
-				break
+				computePaths = append(computePaths, cand)
 			}
 		}
-		if uriCompute {
-			break
-		}
 	}
-	if !uriCompute {
+	if len(computePaths) == 0 {
 		return isABCI, isCompute, invalid, contracts
 	}
 	isCompute = true
+	buckets, hasNonListing := collectSyntheticBuckets(computePaths)
+	contracts = append(contracts, buckets...)
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	for _, raw := range dataRaws {
 		b, ok := decodeABCIData(raw, true)
@@ -966,7 +1421,7 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 		if !ok {
 			return true, true, true, nil
 		}
-		if c != "" {
+		if hasNonListing && c != "" {
 			contracts = append(contracts, c)
 		}
 	}
@@ -975,44 +1430,47 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 
 // inspectLCDABCI determines whether an LCD request targets REST abci_query or
 // gRPC-Web ABCIQuery, whether the inner path targets a compute query, and any
-// contract address extracted from its data payload.
-func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI, isCompute, invalid bool, contract string) {
+// contract addresses or synthetic bucket keys extracted from its parameters.
+func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI, isCompute, invalid bool, contracts []string) {
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	switch clean {
 	case lcdABCIQueryPath:
 		query, _ := url.ParseQuery(rawQuery)
+		var computePaths []string
 		for _, p := range valuesFold(query, "path") {
 			if isABCIComputePath(p) {
-				isCompute = true
-				break
+				computePaths = append(computePaths, p)
 			}
 		}
-		if !isCompute {
-			return true, false, false, ""
+		if len(computePaths) == 0 {
+			return true, false, false, nil
 		}
+		isCompute = true
+		buckets, hasNonListing := collectSyntheticBuckets(computePaths)
+		contracts = append(contracts, buckets...)
 		for _, d := range valuesFold(query, "data") {
 			b, ok := decodeABCIData(d, false)
 			if !ok {
-				return true, true, true, ""
+				return true, true, true, nil
 			}
 			c, ok := extractContractFromProtobuf(b)
 			if !ok {
-				return true, true, true, ""
+				return true, true, true, nil
 			}
-			if c != "" {
-				contract = c
+			if hasNonListing && c != "" {
+				contracts = append(contracts, c)
 			}
 		}
-		return true, true, false, contract
+		return true, true, false, contracts
 	case grpcWebABCIQuery:
 		msgs, why := grpcWebMessages(contentType, body)
 		if why != allow {
-			return true, false, true, ""
+			return true, false, true, nil
 		}
 		for _, m := range msgs {
 			fields, ok := pbFields(m)
 			if !ok {
-				return true, false, true, ""
+				return true, false, true, nil
 			}
 			var lastPath string
 			var lastData []byte
@@ -1026,18 +1484,21 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 			}
 			if isABCIComputePath(lastPath) {
 				isCompute = true
+				bucket := computeSyntheticBucket(lastPath)
 				c, ok := extractContractFromProtobuf(lastData)
 				if !ok {
-					return true, true, true, ""
+					return true, true, true, nil
 				}
-				if c != "" {
-					contract = c
+				if bucket != "" {
+					contracts = append(contracts, bucket)
+				} else if c != "" {
+					contracts = append(contracts, c)
 				}
 			}
 		}
-		return true, isCompute, false, contract
+		return true, isCompute, false, contracts
 	}
-	return false, false, false, ""
+	return false, false, false, nil
 }
 
 func isFormContentType(ct string) bool {
@@ -1061,16 +1522,37 @@ func CheckLCD(withBody bool, method, uri, contentType string, body []byte) Reaso
 	if err != nil || u.Scheme != "" || u.Host != "" {
 		return reasonParse
 	}
-	clean := strings.ToLower(path.Clean("/" + decodePathLenient(u.Path)))
-	writes := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch
-	if writes && (isFormContentType(contentType) || clean == lcdABCIQueryPath) {
-		return reasonParse
+	rawPath := u.RawPath
+	if rawPath == "" {
+		rawPath = u.Path
+	}
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	isGRPCWeb := isGRPCWebContentType(contentType)
+	writes := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
+	if writes {
+		if isFormContentType(contentType) || clean == lcdABCIQueryPath {
+			return reasonParse
+		}
+		if method != http.MethodPost {
+			return reasonMethod
+		}
+		if !isGRPCWeb {
+			if clean == grpcWebABCIQuery || clean == grpcWebTxsEvent {
+				return reasonParse
+			}
+			if !allowedLCDPostPaths[clean] {
+				return reasonMethod
+			}
+		}
+	}
+	if isGRPCWeb && !withBody {
+		return reasonNeedsBody
 	}
 	if why := CheckLCDURI(method, u, withBody); why != allow {
 		return why
 	}
-	if withBody {
-		return CheckGRPCWeb(u.Path, contentType, body)
+	if withBody && (isGRPCWeb || clean == grpcWebABCIQuery || clean == grpcWebTxsEvent) {
+		return CheckGRPCWeb(rawPath, contentType, body)
 	}
 	return allow
 }
