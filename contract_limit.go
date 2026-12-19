@@ -206,8 +206,9 @@ func computeSyntheticBucket(rawPath string) string {
 func extractContractAddress(rawPath, contentType string, body []byte) (string, bool) {
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	if strings.HasPrefix(clean, secretComputeDotPrefix) {
+		bucket := computeSyntheticBucket(clean)
 		if len(body) == 0 && strings.TrimSpace(contentType) == "" {
-			return computeSyntheticBucket(clean), false
+			return bucket, false
 		}
 		msgs, why := grpcWebMessages(contentType, body)
 		if why != allow {
@@ -223,10 +224,10 @@ func extractContractAddress(rawPath, contentType string, body []byte) (string, b
 				contract = c
 			}
 		}
-		if contract != "" {
-			return contract, false
+		if bucket != "" {
+			return bucket, false
 		}
-		return computeSyntheticBucket(clean), false
+		return contract, false
 	}
 
 	if bucket := computeSyntheticBucket(clean); bucket != "" {

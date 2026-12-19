@@ -605,6 +605,195 @@ func (s *wsSession) nextReadDeadline(now time.Time) time.Time {
 	return dl
 }
 
+func isValidWSSubID(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return false
+	}
+	if b[0] == '"' {
+		var s string
+		if json.Unmarshal(b, &s) != nil {
+			return false
+		}
+		return len(s) > 0 && !strings.HasPrefix(s, wsNoncePrefix)
+	}
+	return isValidWSABCIID(b)
+}
+
+func parseExactUnsubscribeQuery(params json.RawMessage) (string, bool) {
+	b := bytes.TrimSpace(params)
+	if len(b) == 0 {
+		return "", false
+	}
+	if b[0] == '{' {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		tok, err := dec.Token()
+		if err != nil {
+			return "", false
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '{' {
+			return "", false
+		}
+		seen := map[string]bool{}
+		var q string
+		found := false
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return "", false
+			}
+			key, ok := kt.(string)
+			if !ok {
+				return "", false
+			}
+			lk := strings.ToLower(strings.TrimSpace(key))
+			if seen[lk] {
+				return "", false
+			}
+			seen[lk] = true
+			var val json.RawMessage
+			if err := dec.Decode(&val); err != nil {
+				return "", false
+			}
+			if key != "query" {
+				return "", false
+			}
+			var s string
+			if json.Unmarshal(val, &s) != nil || strings.TrimSpace(s) == "" {
+				return "", false
+			}
+			q = strings.TrimSpace(s)
+			found = true
+		}
+		if _, err := dec.Token(); err != nil {
+			return "", false
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			return "", false
+		}
+		return q, found
+	}
+	if b[0] == '[' {
+		var arr []json.RawMessage
+		if json.Unmarshal(b, &arr) != nil || len(arr) != 1 {
+			return "", false
+		}
+		var s string
+		if json.Unmarshal(arr[0], &s) != nil || strings.TrimSpace(s) == "" {
+			return "", false
+		}
+		return strings.TrimSpace(s), true
+	}
+	return "", false
+}
+
+func isEmptyParams(params json.RawMessage) bool {
+	b := bytes.TrimSpace(params)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return true
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(b, &m) == nil {
+		return len(m) == 0
+	}
+	var a []json.RawMessage
+	if json.Unmarshal(b, &a) == nil {
+		return len(a) == 0
+	}
+	return false
+}
+
+// parseCanonicalWSUnsubOp parses a single-object JSON-RPC unsubscribe or
+// unsubscribe_all request with strict lowercase keys, exact method name, and
+// a non-null, non-empty ID so only valid CometBFT unsubscribe requests release
+// tracked subscription slots.
+func parseCanonicalWSUnsubOp(msg []byte) (subOp, bool) {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(msg)))
+	tok, err := dec.Token()
+	if err != nil {
+		return subOp{}, false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return subOp{}, false
+	}
+	seen := map[string]bool{}
+	var (
+		hasID     bool
+		method    string
+		hasParams bool
+		params    json.RawMessage
+	)
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return subOp{}, false
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return subOp{}, false
+		}
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if seen[lk] {
+			return subOp{}, false
+		}
+		seen[lk] = true
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return subOp{}, false
+		}
+		switch key {
+		case "jsonrpc":
+			var ver string
+			if json.Unmarshal(val, &ver) != nil || ver != "2.0" {
+				return subOp{}, false
+			}
+		case "id":
+			if !isValidWSSubID(val) {
+				return subOp{}, false
+			}
+			hasID = true
+		case "method":
+			var m string
+			if json.Unmarshal(val, &m) != nil {
+				return subOp{}, false
+			}
+			method = m
+		case "params":
+			params = append(json.RawMessage(nil), bytes.TrimSpace(val)...)
+			hasParams = true
+		default:
+			return subOp{}, false
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return subOp{}, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return subOp{}, false
+	}
+	if !hasID {
+		return subOp{}, false
+	}
+	switch method {
+	case "unsubscribe":
+		if !hasParams {
+			return subOp{}, false
+		}
+		q, ok := parseExactUnsubscribeQuery(params)
+		if !ok {
+			return subOp{}, false
+		}
+		return subOp{kind: subOpUnsubscribe, query: q}, true
+	case "unsubscribe_all":
+		if hasParams && !isEmptyParams(params) {
+			return subOp{}, false
+		}
+		return subOp{kind: subOpUnsubscribeAll}, true
+	default:
+		return subOp{}, false
+	}
+}
+
 func (s *wsSession) applySubOps(ops []subOp) bool {
 	if len(ops) == 0 {
 		return true
@@ -1310,11 +1499,20 @@ func (s *wsSession) clientToNode() {
 		if v.Reason == allow && hasReservedWSNonceID(v.IDs) {
 			v.Reason = reasonParse
 		}
-		if v.Reason == allow && v.HasABCIQuery && (v.Batch || len(v.IDs) != 1 || len(v.SubOps) > 0) {
+		if v.Reason == allow && v.HasABCIQuery && (v.Batch || v.TotalReqs != 1 || v.HasSubOp) {
 			v.Reason = reasonParse
 		}
-		if v.Reason == allow && len(v.SubOps) > 0 && !s.applySubOps(v.SubOps) {
-			v.Reason = reasonSubscribeCap
+		if v.Reason == allow && v.HasSubOp && (v.Batch || v.TotalReqs != 1) {
+			v.Reason = reasonParse
+		}
+		if v.Reason == allow && v.HasSubOp {
+			ops := v.SubOps
+			if unsubOp, ok := parseCanonicalWSUnsubOp(msg); ok {
+				ops = append(ops, unsubOp)
+			}
+			if len(ops) > 0 && !s.applySubOps(ops) {
+				v.Reason = reasonSubscribeCap
+			}
 		}
 		if v.Reason != allow {
 			s.g.wsBlocked.Add(1)

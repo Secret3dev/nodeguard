@@ -193,7 +193,14 @@ func TestLCDGRPCWebAndPaginationEndToEnd(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("unexpected LCD POST: got %d, want 403", resp.StatusCode)
 	}
-	for _, allowedPost := range []string{"/cosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/simulate"} {
+	for _, allowedPost := range []string{
+		"/cosmos/tx/v1beta1/txs",
+		"/cosmos/tx/v1beta1/simulate",
+		"/cosmos/tx/v1beta1/encode",
+		"/cosmos/tx/v1beta1/decode",
+		"/cosmos/tx/v1beta1/encode/amino",
+		"/cosmos/tx/v1beta1/decode/amino",
+	} {
 		resp, err = http.Post("http://"+lcdAddr+allowedPost, "application/json", strings.NewReader(`{"tx_bytes":"AQI="}`))
 		if err != nil {
 			t.Fatal(err)
@@ -204,9 +211,12 @@ func TestLCDGRPCWebAndPaginationEndToEnd(t *testing.T) {
 		}
 	}
 
-	// REST pagination.count_total and pagination.offset enforcement.
+	// REST pagination.count_total, pagination.countTotal, and pagination.offset enforcement.
 	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/cosmos/auth/v1beta1/accounts?pagination.count_total=true"); c != http.StatusBadRequest {
 		t.Fatalf("REST count_total on unbounded path: got %d, want 400", c)
+	}
+	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/cosmos/auth/v1beta1/accounts?pagination.countTotal=true"); c != http.StatusBadRequest {
+		t.Fatalf("REST countTotal camelCase on unbounded path: got %d, want 400", c)
 	}
 	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/cosmos/bank/v1beta1/balances/secret1abc?pagination.count_total=true&pagination.offset=10000"); c != http.StatusOK {
 		t.Fatalf("REST count_total on bounded path: got %d, want 200", c)
@@ -231,6 +241,7 @@ func TestComputeListingSyntheticBuckets(t *testing.T) {
 		{"/secret/compute/v1beta1/contracts/42", "", nil, syntheticComputeContractsByCodeBucket},
 		{"/compute/v1beta1/code/42/contracts", "", nil, syntheticComputeContractsByCodeBucket},
 		{"/secret.compute.v1beta1.Query/Codes", "application/grpc-web+proto", grpcWebFrame(nil), syntheticComputeCodesBucket},
+		{"/secret.compute.v1beta1.Query/Codes", "application/grpc-web+proto", grpcWebFrame(pbString(1, "secret1examplecontract00000000000000000000")), syntheticComputeCodesBucket},
 		{"/secret.compute.v1beta1.Query/ContractsByCodeId", "application/grpc-web+proto", grpcWebFrame(pbVarint(1, 42)), syntheticComputeContractsByCodeBucket},
 	}
 	for _, tc := range cases {
@@ -447,19 +458,15 @@ func TestWebSocketSubscribeBoundsAndActiveCap(t *testing.T) {
 		t.Fatalf("expected error for EXISTS subscribe: %v", badReply)
 	}
 
-	// Batch of 6 valid subscribes exceeds cap=5 and leaves active set empty.
+	// Batched subscribe message is rejected with reasonParse and leaves active set empty.
 	batch6 := `[` +
 		`{"jsonrpc":"2.0","id":201,"method":"subscribe","params":{"query":"tm.event='Tx' AND k='1'"}},` +
-		`{"jsonrpc":"2.0","id":202,"method":"subscribe","params":{"query":"tm.event='Tx' AND k='2'"}},` +
-		`{"jsonrpc":"2.0","id":203,"method":"subscribe","params":{"query":"tm.event='Tx' AND k='3'"}},` +
-		`{"jsonrpc":"2.0","id":204,"method":"subscribe","params":{"query":"tm.event='Tx' AND k='4'"}},` +
-		`{"jsonrpc":"2.0","id":205,"method":"subscribe","params":{"query":"tm.event='Tx' AND k='5'"}},` +
-		`{"jsonrpc":"2.0","id":206,"method":"subscribe","params":{"query":"tm.event='Tx' AND k='6'"}}` +
+		`{"jsonrpc":"2.0","id":202,"method":"subscribe","params":{"query":"tm.event='Tx' AND k='2'"}}` +
 		`]`
 	c.send(opText, []byte(batch6))
 	_, batchResp := c.read()
-	if !strings.Contains(string(batchResp), string(reasonSubscribeCap)) {
-		t.Fatalf("batch of 6 subscribes expected %q, got %s", reasonSubscribeCap, string(batchResp))
+	if !strings.Contains(string(batchResp), string(reasonParse)) {
+		t.Fatalf("batched subscribe expected %q, got %s", reasonParse, string(batchResp))
 	}
 
 	// 5 distinct subscribes succeed.
@@ -468,6 +475,35 @@ func TestWebSocketSubscribeBoundsAndActiveCap(t *testing.T) {
 		reply := c.call(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"subscribe","params":{"query":%q}}`, i, q))
 		if reply["error"] != nil {
 			t.Fatalf("subscribe #%d failed: %v", i, reply)
+		}
+	}
+
+	// Non-canonical unsubscribe / unsubscribe_all variants must NOT free any slots.
+	nonCanonicalUnsubs := []struct {
+		name     string
+		msg      string
+		rejected bool
+	}{
+		{"uppercase UNSUBSCRIBE_ALL", `{"jsonrpc":"2.0","id":301,"method":"UNSUBSCRIBE_ALL"}`, false},
+		{"missing id unsubscribe_all", `{"jsonrpc":"2.0","method":"unsubscribe_all"}`, false},
+		{"null id unsubscribe_all", `{"jsonrpc":"2.0","id":null,"method":"unsubscribe_all"}`, false},
+		{"empty string id unsubscribe_all", `{"jsonrpc":"2.0","id":"","method":"unsubscribe_all"}`, false},
+		{"uppercase QUERY param key", `{"jsonrpc":"2.0","id":302,"method":"unsubscribe","params":{"QUERY":"tm.event='Tx' AND message.action='a1'"}}`, false},
+		{"uppercase METHOD key", `{"jsonrpc":"2.0","id":303,"METHOD":"unsubscribe_all"}`, false},
+		{"batch array unsubscribe_all", `[{"jsonrpc":"2.0","id":304,"method":"unsubscribe_all"}]`, true},
+		{"concatenated status and unsubscribe_all", `{"jsonrpc":"2.0","id":305,"method":"status"} {"jsonrpc":"2.0","id":306,"method":"unsubscribe_all"}`, true},
+	}
+	for _, tc := range nonCanonicalUnsubs {
+		c.send(opText, []byte(tc.msg))
+		_, rawReply := c.read()
+		if tc.rejected && !strings.Contains(string(rawReply), string(reasonParse)) {
+			t.Fatalf("%s: expected %q, got %s", tc.name, reasonParse, string(rawReply))
+		}
+		// 6th subscribe must still be rejected with reasonSubscribeCap.
+		checkCap := c.call(`{"jsonrpc":"2.0","id":399,"method":"subscribe","params":{"query":"tm.event='Tx' AND message.action='a6'"}}`)
+		errObj, _ := checkCap["error"].(map[string]any)
+		if errObj == nil || errObj["data"] != string(reasonSubscribeCap) {
+			t.Fatalf("after %s, 6th subscribe should be rejected with %q, got %v", tc.name, reasonSubscribeCap, checkCap)
 		}
 	}
 

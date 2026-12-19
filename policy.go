@@ -397,38 +397,52 @@ type RPCVerdict struct {
 	Reason             Reason
 	IDs                []json.RawMessage
 	Batch              bool
+	TotalReqs          int
 	HasABCIQuery       bool
 	HasComputeABCI     bool
+	HasSubOp           bool
 	ComputeContracts   []string
 	InvalidComputeData bool
 	SubOps             []subOp
 }
 
-func extractQueryParam(params json.RawMessage) (string, bool) {
-	params = bytes.TrimSpace(params)
-	if len(params) == 0 || bytes.Equal(params, []byte("null")) {
-		return "", true
+func rawObjectHasSubMethod(raw json.RawMessage) bool {
+	low := bytes.ToLower(raw)
+	if !bytes.Contains(low, []byte("subscribe")) {
+		return false
 	}
-	var m map[string]json.RawMessage
-	if json.Unmarshal(params, &m) == nil {
-		if raw, ok := m["query"]; ok {
-			return stringArg(raw)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return false
 		}
-		for k, raw := range m {
-			if strings.EqualFold(strings.TrimSpace(k), "query") {
-				return stringArg(raw)
+		key, ok := kt.(string)
+		if !ok {
+			return false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "method") {
+			var m string
+			if json.Unmarshal(val, &m) == nil {
+				switch strings.ToLower(strings.TrimSpace(m)) {
+				case "subscribe", "unsubscribe", "unsubscribe_all":
+					return true
+				}
 			}
 		}
-		return "", true
 	}
-	var a []json.RawMessage
-	if json.Unmarshal(params, &a) == nil {
-		if len(a) == 0 {
-			return "", true
-		}
-		return stringArg(a[0])
-	}
-	return "", false
+	return false
 }
 
 func abciDataParams(params json.RawMessage) ([]string, bool) {
@@ -530,6 +544,7 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 		}
 		return
 	}
+	bucket := computeSyntheticBucket(matchedPath)
 	added := false
 	for _, rawData := range dataVals {
 		b, ok := decodeABCIData(rawData, true)
@@ -548,15 +563,15 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 			}
 			return
 		}
-		if c != "" {
+		if bucket == "" && c != "" {
 			v.ComputeContracts = append(v.ComputeContracts, c)
 			added = true
 		}
 	}
-	if !added {
-		if bucket := computeSyntheticBucket(matchedPath); bucket != "" {
-			v.ComputeContracts = append(v.ComputeContracts, bucket)
-		}
+	if bucket != "" {
+		v.ComputeContracts = append(v.ComputeContracts, bucket)
+	} else if !added {
+		// No contract address extracted and not a synthetic listing path.
 	}
 }
 
@@ -634,15 +649,16 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 			method := strings.ToLower(strings.TrimSpace(r.Method))
 			switch method {
 			case "subscribe":
-				if q, ok := extractQueryParam(r.Params); ok {
-					v.SubOps = append(v.SubOps, subOp{kind: subOpSubscribe, query: strings.TrimSpace(q)})
+				v.HasSubOp = true
+				if args, ok := paramsArgs("subscribe", r.Params); ok && len(args["query"]) > 0 {
+					v.SubOps = append(v.SubOps, subOp{kind: subOpSubscribe, query: strings.TrimSpace(args["query"][0])})
 				}
-			case "unsubscribe":
-				if q, ok := extractQueryParam(r.Params); ok {
-					v.SubOps = append(v.SubOps, subOp{kind: subOpUnsubscribe, query: strings.TrimSpace(q)})
+			case "unsubscribe", "unsubscribe_all":
+				v.HasSubOp = true
+			default:
+				if rawObjectHasSubMethod(item.raw) {
+					v.HasSubOp = true
 				}
-			case "unsubscribe_all":
-				v.SubOps = append(v.SubOps, subOp{kind: subOpUnsubscribeAll})
 			}
 			if method == "abci_query" || rawObjectHasABCIMethod(item.raw) {
 				v.HasABCIQuery = true
@@ -651,6 +667,7 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 			}
 		}
 	}
+	v.TotalReqs = totalReqs
 	if abciCount > 1 || (v.HasComputeABCI && (v.Batch || totalReqs > 1)) {
 		if v.Reason == allow {
 			v.Reason = reasonBatchABCI
@@ -844,7 +861,9 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 	if overLimit(valuesFold(query, "pagination.offset"), pageOffsetMax) {
 		return reasonPageLimit
 	}
-	if !isBoundedPagePath(clean) && isCountTotalTrue(valuesFold(query, "pagination.count_total")) {
+	if !isBoundedPagePath(clean) &&
+		(isCountTotalTrue(valuesFold(query, "pagination.count_total")) ||
+			isCountTotalTrue(valuesFold(query, "pagination.countTotal"))) {
 		return reasonPageLimit
 	}
 	return allow
@@ -896,6 +915,8 @@ func grpcWebMessages(contentType string, body []byte) ([][]byte, Reason) {
 	return out, allow
 }
 
+const pbMaxFieldNum = (1 << 29) - 1
+
 type pbField struct {
 	num   uint64
 	wire  uint64
@@ -912,7 +933,7 @@ func pbFields(b []byte) ([]pbField, bool) {
 		}
 		b = b[n:]
 		f := pbField{num: key >> 3, wire: key & 7}
-		if f.num == 0 {
+		if f.num == 0 || f.num > pbMaxFieldNum {
 			return nil, false
 		}
 		switch f.wire {
@@ -946,9 +967,151 @@ func pbFields(b []byte) ([]pbField, bool) {
 	return out, true
 }
 
+// pbCompatUvarint decodes an unsigned varint up to 10 bytes, flagging
+// nonCanonical when a 10th byte has high bits set (> 1).
+func pbCompatUvarint(b []byte) (val uint64, n int, nonCanonical bool, ok bool) {
+	for shift := uint(0); shift < 64; shift += 7 {
+		if n >= len(b) {
+			return 0, 0, false, false
+		}
+		c := b[n]
+		n++
+		if shift == 63 && c > 1 {
+			nonCanonical = true
+		}
+		val |= uint64(c&0x7F) << shift
+		if c < 0x80 {
+			return val, n, nonCanonical, true
+		}
+	}
+	return 0, 0, false, false
+}
+
+// skipPBGroup iteratively skips a balanced protobuf group (wire types 3 and 4).
+func skipPBGroup(b []byte) ([]byte, bool) {
+	depth := 1
+	for depth > 0 {
+		if len(b) == 0 {
+			return nil, false
+		}
+		key, n, _, ok := pbCompatUvarint(b)
+		if !ok {
+			return nil, false
+		}
+		b = b[n:]
+		if int32(key>>3) <= 0 {
+			return nil, false
+		}
+		switch key & 7 {
+		case 0:
+			_, n, _, ok = pbCompatUvarint(b)
+			if !ok {
+				return nil, false
+			}
+			b = b[n:]
+		case 1:
+			if len(b) < 8 {
+				return nil, false
+			}
+			b = b[8:]
+		case 2:
+			l, n, _, ok := pbCompatUvarint(b)
+			if !ok || l > uint64(len(b)-n) {
+				return nil, false
+			}
+			b = b[n+int(l):]
+		case 3:
+			depth++
+		case 4:
+			depth--
+		case 5:
+			if len(b) < 4 {
+				return nil, false
+			}
+			b = b[4:]
+		default:
+			return nil, false
+		}
+	}
+	return b, true
+}
+
+// pbFieldsCompat decodes embedded protobuf submessages using wire semantics
+// that normalize 32-bit field numbers, skip balanced groups, and decode 10-byte
+// varints while reporting whether any non-canonical encoding appeared.
+func pbFieldsCompat(b []byte) ([]pbField, bool, bool) {
+	var out []pbField
+	nonCanonical := false
+	for len(b) > 0 {
+		key, n, nc, ok := pbCompatUvarint(b)
+		if !ok {
+			return nil, false, false
+		}
+		if nc {
+			nonCanonical = true
+		}
+		b = b[n:]
+		rawNum := key >> 3
+		fieldNum := int32(rawNum)
+		if fieldNum <= 0 {
+			return nil, false, false
+		}
+		if rawNum > pbMaxFieldNum {
+			nonCanonical = true
+		}
+		f := pbField{num: uint64(fieldNum), wire: key & 7}
+		switch f.wire {
+		case 0:
+			v, n, nc, ok := pbCompatUvarint(b)
+			if !ok {
+				return nil, false, false
+			}
+			if nc {
+				nonCanonical = true
+			}
+			f.value, b = v, b[n:]
+		case 1:
+			if len(b) < 8 {
+				return nil, false, false
+			}
+			f.value, b = binary.LittleEndian.Uint64(b[:8]), b[8:]
+		case 2:
+			l, n, nc, ok := pbCompatUvarint(b)
+			if !ok || l > uint64(len(b)-n) {
+				return nil, false, false
+			}
+			if nc {
+				nonCanonical = true
+			}
+			f.bytes, b = b[n:n+int(l)], b[n+int(l):]
+		case 3:
+			rest, ok := skipPBGroup(b)
+			if !ok {
+				return nil, false, false
+			}
+			nonCanonical = true
+			b = rest
+			continue
+		case 5:
+			if len(b) < 4 {
+				return nil, false, false
+			}
+			f.value, b = uint64(binary.LittleEndian.Uint32(b[:4])), b[4:]
+		default:
+			return nil, false, false
+		}
+		out = append(out, f)
+	}
+	return out, nonCanonical, true
+}
+
 var allowedLCDPostPaths = map[string]bool{
-	"/cosmos/tx/v1beta1/txs":      true,
-	"/cosmos/tx/v1beta1/simulate": true,
+	"/cosmos/tx/v1beta1/txs":          true,
+	"/cosmos/tx/v1beta1/simulate":     true,
+	"/cosmos/tx/v1beta1/encode":       true,
+	"/cosmos/tx/v1beta1/decode":       true,
+	"/cosmos/tx/v1beta1/encode/amino": true,
+	"/cosmos/tx/v1beta1/decode/amino": true,
 }
 
 var boundedGRPCWebPaths = map[string]bool{
@@ -976,6 +1139,8 @@ var nonPaginatedGRPCWebPaths = map[string]bool{
 	"/cosmos.tx.v1beta1.service/txencode":                    true,
 	"/cosmos.tx.v1beta1.service/txdecodeamino":               true,
 	"/cosmos.tx.v1beta1.service/txencodeamino":               true,
+	"/ibc.core.channel.v1.query/unreceivedpackets":           true,
+	"/ibc.core.channel.v1.query/unreceivedacks":              true,
 	"/secret.compute.v1beta1.query/querysecretcontract":      true,
 	"/secret.compute.v1beta1.query/batchquerysecretcontract": true,
 	"/cosmwasm.wasm.v1.query/smartcontractstate":             true,
@@ -996,20 +1161,23 @@ func isGRPCWebContentType(ct string) bool {
 // checkGRPCWebPageRequest enforces PageRequest pagination bounds (limit,
 // offset, count_total) on a decoded protobuf submessage whose fields in 1..5
 // match cosmos.base.query.v1beta1.PageRequest wire types.
-func checkGRPCWebPageRequest(sub []pbField, limitMax uint64, allowCountTotal bool) Reason {
+func checkGRPCWebPageRequest(sub []pbField, nonCanonical bool, limitMax uint64, allowCountTotal bool) Reason {
 	if len(sub) == 0 {
 		return allow
 	}
+	hasPageField := false
 	for _, f := range sub {
 		switch f.num {
 		case 1:
 			if f.wire != 2 {
 				return allow
 			}
+			hasPageField = true
 		case 2, 3, 4, 5:
 			if f.wire != 0 {
 				return allow
 			}
+			hasPageField = true
 		}
 	}
 	for _, f := range sub {
@@ -1027,6 +1195,9 @@ func checkGRPCWebPageRequest(sub []pbField, limitMax uint64, allowCountTotal boo
 				return reasonPageLimit
 			}
 		}
+	}
+	if nonCanonical && hasPageField {
+		return reasonParse
 	}
 	return allow
 }
@@ -1109,11 +1280,11 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 			if f.wire != 2 || len(f.bytes) == 0 {
 				continue
 			}
-			sub, ok := pbFields(f.bytes)
+			sub, nonCanonical, ok := pbFieldsCompat(f.bytes)
 			if !ok {
 				continue
 			}
-			if why := checkGRPCWebPageRequest(sub, limitMax, allowCountTotal); why != allow {
+			if why := checkGRPCWebPageRequest(sub, nonCanonical, limitMax, allowCountTotal); why != allow {
 				return why
 			}
 		}
@@ -1234,7 +1405,7 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 		return isABCI, isCompute, invalid, contracts
 	}
 	isCompute = true
-	added := false
+	bucket := computeSyntheticBucket(matchedPath)
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	for _, raw := range dataRaws {
 		b, ok := decodeABCIData(raw, true)
@@ -1245,15 +1416,12 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 		if !ok {
 			return true, true, true, nil
 		}
-		if c != "" {
+		if bucket == "" && c != "" {
 			contracts = append(contracts, c)
-			added = true
 		}
 	}
-	if !added {
-		if bucket := computeSyntheticBucket(matchedPath); bucket != "" {
-			contracts = append(contracts, bucket)
-		}
+	if bucket != "" {
+		contracts = append(contracts, bucket)
 	}
 	return isABCI, isCompute, invalid, contracts
 }
@@ -1277,6 +1445,7 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 		if !isCompute {
 			return true, false, false, ""
 		}
+		bucket := computeSyntheticBucket(matchedPath)
 		for _, d := range valuesFold(query, "data") {
 			b, ok := decodeABCIData(d, false)
 			if !ok {
@@ -1290,8 +1459,8 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 				contract = c
 			}
 		}
-		if contract == "" {
-			contract = computeSyntheticBucket(matchedPath)
+		if bucket != "" {
+			contract = bucket
 		}
 		return true, true, false, contract
 	case grpcWebABCIQuery:
@@ -1316,14 +1485,15 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 			}
 			if isABCIComputePath(lastPath) {
 				isCompute = true
+				bucket := computeSyntheticBucket(lastPath)
 				c, ok := extractContractFromProtobuf(lastData)
 				if !ok {
 					return true, true, true, ""
 				}
-				if c != "" {
+				if bucket != "" {
+					contract = bucket
+				} else if c != "" {
 					contract = c
-				} else if contract == "" {
-					contract = computeSyntheticBucket(lastPath)
 				}
 			}
 		}
