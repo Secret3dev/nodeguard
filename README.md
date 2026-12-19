@@ -45,10 +45,13 @@ See [`config.example.json`](config.example.json). Changes are picked up automati
 |-------|---------|---------|
 | `rpc_listen` / `lcd_listen` | `127.0.0.1:18657` / `18317` | Loopback bind addresses |
 | `rpc_backends` / `lcd_backends` | `[]` | Default pool upstream URLs with per-backend `health_url` |
-| `pools` / `hosts` | `{}` / `{}` | Optional named backend pools (`rpc_backends`, `lcd_backends`, optional `compute`/`abci` overrides) and `Host` routing (`"pool"` or `{"pool":"...","exempt_ws_per_ip":true}`) |
+| `pools` / `hosts` | `{}` / `{}` | Optional named backend pools (`rpc_backends`, `lcd_backends`, optional `compute`/`abci`/`ws_max`/`ws_per_ip` overrides) and `Host` routing (`"pool"` or `{"pool":"...","exempt_ws_per_ip":true,"ws_per_ip":...}`) |
 | `trusted_proxies` | loopback CIDRs | Proxies trusted for `X-Forwarded-For` / `X-Real-IP` |
 | `ws_per_ip` / `ws_max` | `16` / `1024` | WebSocket connection limits |
-| `compute.per_node_max` | `5` (hard max `6`) | Max concurrent compute queries per LCD backend |
+| `ws_msgs_per_sec` / `ws_msgs_burst` | `60` / `120` | Per-connection WebSocket frame rate limit and burst |
+| `ws_app_idle_timeout_ms` | `900000` (15 m) | Max idle time without application WebSocket frames |
+| `max_inflight_body_bytes` | `268435456` (256 MiB) | Global in-flight HTTP request-body byte budget |
+| `compute.per_node_max` | `5` (hard max `6`) | Max concurrent compute queries per physical node across LCD, RPC, and WebSocket |
 | `compute.queue_max` | `64` | Max queued compute requests before `429` |
 | `compute.queue_timeout_ms` | `12000` | Max wait in compute queue before `429` |
 | `compute.backend_timeout_ms` | `30000` | Upstream response timeout |

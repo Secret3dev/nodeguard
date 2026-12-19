@@ -27,7 +27,51 @@ import (
 	"time"
 )
 
-const maxABCIResponseBytes = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
+const (
+	maxABCIResponseBytes = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
+	bodyReadChunkBytes   = 32 << 10
+)
+
+// bodyByteBudget bounds total in-flight HTTP request-body bytes across all
+// RPC and LCD requests so slow multi-MiB body floods cannot exhaust memory.
+type bodyByteBudget struct {
+	mu          sync.Mutex
+	used        int64
+	rejected503 atomic.Uint64
+}
+
+func (b *bodyByteBudget) tryAcquire(n, limit int64) bool {
+	if n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used+n > limit {
+		b.rejected503.Add(1)
+		return false
+	}
+	b.used += n
+	return true
+}
+
+func (b *bodyByteBudget) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		b.used = 0
+	}
+	b.mu.Unlock()
+}
+
+func (b *bodyByteBudget) stats() (used int64, rejected uint64) {
+	b.mu.Lock()
+	used = b.used
+	b.mu.Unlock()
+	return used, b.rejected503.Load()
+}
 
 type healthEntry struct {
 	healthy     bool
@@ -54,17 +98,21 @@ type Guard struct {
 	lcdHealthMu sync.Mutex
 	lcdHealth   map[string]*healthEntry
 
-	poolsMu  sync.RWMutex
-	pools    map[string]*poolState
-	gate     *ComputeGate // default pool compute gate
-	abciGate *ABCIGate    // default pool RPC ABCI gate
+	poolsMu      sync.RWMutex
+	pools        map[string]*poolState
+	computeHosts *computeHostPool
+	gate         *ComputeGate // default pool compute gate
+	abciGate     *ABCIGate    // default pool RPC ABCI gate
 
-	ua *uaLimiter
-	ws wsSlots
+	ua         *uaLimiter
+	ws         wsSlots
+	bodyBudget bodyByteBudget
 
+	dialFunc         func(ctx context.Context, network, addr string) (net.Conn, error)
 	dialTimeout      time.Duration
 	handshakeTimeout time.Duration
 	wsIdle           time.Duration
+	wsAppIdle        time.Duration
 
 	healthClient *http.Client
 	rpcClient    *http.Client
@@ -83,45 +131,52 @@ type Guard struct {
 	reasons  map[Reason]uint64
 }
 
+func (g *Guard) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if g.dialFunc != nil {
+		return g.dialFunc(ctx, network, addr)
+	}
+	return (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+}
+
 func NewGuard(cfg *settings, logf func(string, ...any)) *Guard {
 	if logf == nil {
 		logf = log.Printf
-	}
-	dialer := &net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		Proxy:               nil,
-		DialContext:         dialer.DialContext,
-		MaxIdleConnsPerHost: 32,
-		IdleConnTimeout:     90 * time.Second,
 	}
 	g := &Guard{
 		logf:             logf,
 		rpcHealth:        map[string]*healthEntry{},
 		lcdHealth:        map[string]*healthEntry{},
 		pools:            map[string]*poolState{},
+		computeHosts:     newComputeHostPool(),
 		reasons:          map[Reason]uint64{},
 		dialTimeout:      5 * time.Second,
 		handshakeTimeout: 30 * time.Second,
 		wsIdle:           5 * time.Minute,
-		healthClient: &http.Client{
-			Transport: &http.Transport{
-				Proxy:             nil,
-				DialContext:       (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-				DisableKeepAlives: true,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	transport := &http.Transport{
+		Proxy:               nil,
+		DialContext:         g.dial,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	g.healthClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DialContext:       g.dial,
+			DisableKeepAlives: true,
 		},
-		rpcClient: &http.Client{
-			Transport: transport.Clone(),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	g.rpcClient = &http.Client{
+		Transport: transport.Clone(),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
-		lcdClient: &http.Client{
-			Transport: transport.Clone(),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+	}
+	g.lcdClient = &http.Client{
+		Transport: transport.Clone(),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 	g.ua = newUALimiter(cfg.uaRules)
@@ -212,6 +267,9 @@ func (g *Guard) cleanupRemovedPools(cfg *settings) {
 			continue
 		}
 		if ps.computeGate.ng.empty() && ps.abciGate.ng.empty() && ps.lcdABCIGate.ng.empty() {
+			g.computeHosts.unregister(ps.computeGate.ng)
+			g.computeHosts.unregister(ps.abciGate.ng)
+			g.computeHosts.unregister(ps.lcdABCIGate.ng)
 			delete(g.pools, name)
 		}
 	}
@@ -728,22 +786,131 @@ func writeLCDError(w http.ResponseWriter, status int, msg string) {
 	_, _ = w.Write(append(b, '\n'))
 }
 
+// readBoundedBody reads r.Body up to maxBodyBytes while enforcing the global
+// in-flight body byte budget. Callers MUST invoke the returned release func
+// once finished with the body slice.
+func (g *Guard) readBoundedBody(r *http.Request) ([]byte, func(), int) {
+	noop := func() {}
+	if r.ContentLength > maxBodyBytes {
+		return nil, noop, http.StatusRequestEntityTooLarge
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, noop, 0
+	}
+
+	limit := g.config().maxInflightBodyBytes
+	if limit <= 0 {
+		limit = defaultMaxInflightBodyBytes
+	}
+
+	var held int64
+	if r.ContentLength > 0 {
+		if !g.bodyBudget.tryAcquire(r.ContentLength, limit) {
+			return nil, noop, http.StatusServiceUnavailable
+		}
+		held = r.ContentLength
+	}
+
+	releaseHeld := func(n int64) {
+		g.bodyBudget.release(n)
+	}
+
+	initCap := 0
+	if r.ContentLength > 0 {
+		if r.ContentLength < 64<<10 {
+			initCap = int(r.ContentLength)
+		} else {
+			initCap = 64 << 10
+		}
+	}
+	var out []byte
+	if initCap > 0 {
+		out = make([]byte, 0, initCap)
+	}
+
+	var chunk [bodyReadChunkBytes]byte
+	lr := io.LimitReader(r.Body, maxBodyBytes+1)
+	for {
+		n, err := lr.Read(chunk[:])
+		if n > 0 {
+			if len(out)+n > maxBodyBytes {
+				releaseHeld(held)
+				return nil, noop, http.StatusRequestEntityTooLarge
+			}
+			need := int64(len(out) + n)
+			if need > held {
+				delta := need - held
+				if !g.bodyBudget.tryAcquire(delta, limit) {
+					releaseHeld(held)
+					return nil, noop, http.StatusServiceUnavailable
+				}
+				held += delta
+			}
+			out = append(out, chunk[:n]...)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			releaseHeld(held)
+			return nil, noop, http.StatusBadRequest
+		}
+	}
+
+	if actual := int64(len(out)); held > actual {
+		releaseHeld(held - actual)
+		held = actual
+	}
+	if held == 0 {
+		return out, noop, 0
+	}
+	var once sync.Once
+	finalHeld := held
+	return out, func() {
+		once.Do(func() {
+			g.bodyBudget.release(finalHeld)
+		})
+	}, 0
+}
+
+func writeBodyReadError(w http.ResponseWriter, status int) {
+	switch status {
+	case http.StatusServiceUnavailable:
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "request body memory budget exhausted, retry", http.StatusServiceUnavailable)
+	case http.StatusRequestEntityTooLarge:
+		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+	default:
+		http.Error(w, "read error", http.StatusBadRequest)
+	}
+}
+
 // serveGatedABCI acquires an ABCI gate slot with dial-error failover across
 // healthy peers and buffers responses up to maxABCIResponseBytes so the
 // backend slot is released before slow downstream clients finish draining.
-func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []byte, gate *ABCIGate, kind string, capLimit int, v *RPCVerdict) {
+// When computeCap > 0, the slot also consumes from the shared per-physical-host
+// compute concurrency pool.
+func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []byte, gate *ABCIGate, kind string, computeCap int, v *RPCVerdict) {
 	var client *http.Client
 	if kind == "rpc" {
 		client = g.rpcClient
 	} else {
 		client = g.lcdClient
 	}
+	isCompute := computeCap > 0
 	timeout := gate.backendTimeout()
 	var exclude map[string]bool
 	hadDialFail := false
 
 	for attempt := 0; attempt < maxDialFailoverTries; attempt++ {
-		b, status := gate.acquireExcluding(r.Context(), capLimit, exclude)
+		var b *gatedBackend
+		var status int
+		if isCompute {
+			b, status = gate.acquireExcludingCompute(r.Context(), computeCap, exclude)
+		} else {
+			b, status = gate.acquireExcluding(r.Context(), 0, exclude)
+		}
 		switch status {
 		case 0:
 		case http.StatusTooManyRequests:
@@ -772,7 +939,7 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		outReq, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(body))
 		if err != nil {
 			cancel()
-			gate.release(b)
+			gate.releaseCompute(b, isCompute)
 			b.errors.Add(1)
 			http.Error(w, "backend error", http.StatusBadGateway)
 			return
@@ -790,7 +957,7 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		resp, err := client.Do(outReq)
 		if err != nil {
 			cancel()
-			gate.release(b)
+			gate.releaseCompute(b, isCompute)
 			if isDialError(err) && attempt < maxDialFailoverTries-1 && r.Context().Err() == nil {
 				b.errors.Add(1)
 				if kind == "rpc" {
@@ -828,13 +995,13 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		if fullBuffered {
 			resp.Body.Close()
 			cancel()
-			gate.release(b)
+			gate.releaseCompute(b, isCompute)
 		}
 
 		if readErr != nil {
 			resp.Body.Close()
 			cancel()
-			gate.release(b)
+			gate.releaseCompute(b, isCompute)
 			if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 				b.canceled.Add(1)
 				w.WriteHeader(499)
@@ -863,7 +1030,7 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			_, copyErr := io.Copy(w, resp.Body)
 			resp.Body.Close()
 			cancel()
-			gate.release(b)
+			gate.releaseCompute(b, isCompute)
 			if copyErr != nil {
 				b.errors.Add(1)
 				panic(http.ErrAbortHandler)
@@ -906,15 +1073,12 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.guard.rpcChecked.Add(1)
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil {
-		http.Error(w, "read error", http.StatusBadRequest)
+	body, releaseBody, bodyStatus := h.guard.readBoundedBody(r)
+	if bodyStatus != 0 {
+		writeBodyReadError(w, bodyStatus)
 		return
 	}
-	if len(body) > maxBodyBytes {
-		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
-		return
-	}
+	defer releaseBody()
 
 	uri := r.URL.RequestURI()
 	why, v := CheckRPC(true, r.Method, uri, r.Header.Get("Content-Type"), body)
@@ -954,7 +1118,7 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isABCI {
-			capLimit := 0
+			computeCap := 0
 			if isCompute {
 				pc := ps.computeGate.getConfig()
 				if len(contracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
@@ -967,9 +1131,9 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						defer rel()
 					}
 				}
-				capLimit = pc.perNodeMax
+				computeCap = pc.perNodeMax
 			}
-			h.guard.serveGatedABCI(w, r, body, ps.abciGate, "rpc", capLimit, v)
+			h.guard.serveGatedABCI(w, r, body, ps.abciGate, "rpc", computeCap, v)
 			return
 		}
 	}
@@ -1008,15 +1172,12 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil {
-		http.Error(w, "read error", http.StatusBadRequest)
+	body, releaseBody, bodyStatus := h.guard.readBoundedBody(r)
+	if bodyStatus != 0 {
+		writeBodyReadError(w, bodyStatus)
 		return
 	}
-	if len(body) > maxBodyBytes {
-		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
-		return
-	}
+	defer releaseBody()
 
 	uri := r.URL.RequestURI()
 	why := CheckLCD(true, r.Method, uri, r.Header.Get("Content-Type"), body)
@@ -1208,8 +1369,16 @@ type PoolHealth struct {
 	RPCHealthy  int             `json:"rpc_healthy"`
 	LCDBackends int             `json:"lcd_backends"`
 	LCDHealthy  int             `json:"lcd_healthy"`
+	WSOpen      int             `json:"ws_open,omitempty"`
+	WSMax       int             `json:"ws_max,omitempty"`
 	Compute     ComputeSnapshot `json:"compute"`
 	ABCI        GateSnapshot    `json:"abci"`
+}
+
+type BodyBudgetHealth struct {
+	InFlightBytes int64  `json:"in_flight_bytes"`
+	MaxBytes      int64  `json:"max_bytes"`
+	Rejected503   uint64 `json:"rejected_503"`
 }
 
 type HealthStatus struct {
@@ -1220,6 +1389,7 @@ type HealthStatus struct {
 	Compute             ComputeSnapshot       `json:"compute"`
 	ABCI                GateSnapshot          `json:"abci"`
 	WS                  WSHealth              `json:"ws"`
+	BodyBudget          BodyBudgetHealth      `json:"body_budget"`
 	UARateLimits        UARateLimitSnapshot   `json:"ua_rate_limits"`
 	Pools               map[string]PoolHealth `json:"pools,omitempty"`
 }
@@ -1313,6 +1483,8 @@ func (g *Guard) Snapshot() HealthStatus {
 			ph.RPCHealthy = rh
 			ph.LCDBackends = len(pp.lcdBackends)
 			ph.LCDHealthy = lh
+			ph.WSOpen = g.ws.countPool(name)
+			ph.WSMax = pp.effectiveWSMax
 			if ps != nil {
 				ph.Compute = ps.computeGate.snapshot()
 				ph.ABCI = ps.abciGate.snapshot()
@@ -1323,6 +1495,7 @@ func (g *Guard) Snapshot() HealthStatus {
 	}
 
 	wsOpen, wsClients := g.ws.count()
+	bodyUsed, bodyRej := g.bodyBudget.stats()
 	status := "ok"
 	if degraded {
 		status = "degraded"
@@ -1343,8 +1516,8 @@ func (g *Guard) Snapshot() HealthStatus {
 			Checked:  g.lcdChecked.Load(),
 			Blocked:  g.lcdBlocked.Load(),
 		},
-		Compute:      g.gate.snapshot(),
-		ABCI:         g.abciGate.snapshot(),
+		Compute: g.gate.snapshot(),
+		ABCI:    g.abciGate.snapshot(),
 		WS: WSHealth{
 			Open:    wsOpen,
 			Clients: wsClients,
@@ -1353,6 +1526,11 @@ func (g *Guard) Snapshot() HealthStatus {
 			Refused: g.wsRefused.Load(),
 			PerIP:   cfg.wsPerIP,
 			Max:     cfg.wsMax,
+		},
+		BodyBudget: BodyBudgetHealth{
+			InFlightBytes: bodyUsed,
+			MaxBytes:      cfg.maxInflightBodyBytes,
+			Rejected503:   bodyRej,
 		},
 		UARateLimits: g.ua.snapshot(),
 		Pools:        poolsHealth,

@@ -825,7 +825,7 @@ func TestMultiPoolHostRoutingAndWSExempt(t *testing.T) {
 			"lcd-b.example.com":         "pool-b",
 		},
 		"ws_per_ip": 1,
-		"ws_max":    4,
+		"ws_max":    6,
 	})
 	cfg, err := ParseConfig(raw)
 	if err != nil {
@@ -895,7 +895,7 @@ func TestMultiPoolHostRoutingAndWSExempt(t *testing.T) {
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("ws rpc-a #2: got %d, want 429", resp2.StatusCode)
 	}
-	// Exempt partner host allows > ws_per_ip from same IP, up to ws_max.
+	// Exempt partner host allows > ws_per_ip from same IP, up to ws_max/2 ceiling (3).
 	c3, resp3 := dialGuard(t, rpcAddr, "partner-rpc-a.example.com", "198.51.100.20")
 	if resp3.StatusCode != 101 {
 		t.Fatalf("ws exempt partner #1: %d", resp3.StatusCode)
@@ -906,6 +906,11 @@ func TestMultiPoolHostRoutingAndWSExempt(t *testing.T) {
 		t.Fatalf("ws exempt partner #2: %d", resp4.StatusCode)
 	}
 	defer c4.conn.Close()
+	// 4th WS from same IP on exempt host without explicit override hits ws_max/2 ceiling (3).
+	_, resp5 := dialGuard(t, rpcAddr, "partner-rpc-a.example.com", "198.51.100.20")
+	if resp5.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("ws exempt partner over ceiling: got %d, want 429", resp5.StatusCode)
+	}
 	// Verify pool-b WS routes to rpcB, not rpcA.
 	cB, respB := dialGuard(t, rpcAddr, "rpc-b.example.com", "198.51.100.21")
 	if respB.StatusCode != 101 {
