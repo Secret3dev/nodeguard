@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	defaultMaxTrackedContracts = 4096
-	defaultContractIdleTTL     = 5 * time.Minute
+	defaultMaxTrackedContracts            = 4096
+	defaultContractIdleTTL                = 5 * time.Minute
+	syntheticComputeCodesBucket           = "__compute_codes__"
+	syntheticComputeContractsByCodeBucket = "__compute_contracts_by_code__"
 )
 
 // decodePathLenient undoes up to 3 layers of percent-encoding, falling back to
@@ -155,16 +157,57 @@ func decodeABCIData(raw string, preferHex bool) ([]byte, bool) {
 	return nil, false
 }
 
+// computeSyntheticBucket returns a fixed-cardinality bucket key for compute
+// listing endpoints that do not address a single contract (codes and contracts
+// by code ID), so they remain bounded under ComputeGate without unbounded LRU
+// key cardinality.
+func computeSyntheticBucket(rawPath string) string {
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(rawPath))))
+	if strings.HasPrefix(clean, secretComputeDotPrefix) || strings.HasPrefix(clean, "/compute.") {
+		if idx := strings.LastIndexByte(clean, '/'); idx >= 0 {
+			switch clean[idx+1:] {
+			case "codes":
+				return syntheticComputeCodesBucket
+			case "contractsbycodeid":
+				return syntheticComputeContractsByCodeBucket
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(clean, secretComputePrefix) {
+		clean = strings.TrimPrefix(clean, "/secret")
+	}
+	if !strings.HasPrefix(clean, computePrefix) {
+		return ""
+	}
+	segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	if len(segs) < 3 || segs[0] != "compute" || !strings.HasPrefix(segs[1], "v") {
+		return ""
+	}
+	switch segs[2] {
+	case "codes":
+		return syntheticComputeCodesBucket
+	case "contracts":
+		return syntheticComputeContractsByCodeBucket
+	case "code":
+		if len(segs) >= 5 && segs[4] == "contracts" {
+			return syntheticComputeContractsByCodeBucket
+		}
+	}
+	return ""
+}
+
 // extractContractAddress extracts and normalizes (lowercase) a Bech32 contract
 // address from REST compute paths (/compute/..., /secret/compute/...) or
-// gRPC-Web /secret.compute.* requests (protobuf field 1, last-value-wins).
+// gRPC-Web /secret.compute.* requests (protobuf field 1, last-value-wins), or a
+// bounded synthetic bucket key for listing endpoints (/codes, /contracts/{id}).
 // Returns invalid=true when a gRPC-Web compute request is compressed or has an
 // unparseable frame/protobuf payload (callers must reject with 400).
 func extractContractAddress(rawPath, contentType string, body []byte) (string, bool) {
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	if strings.HasPrefix(clean, secretComputeDotPrefix) {
 		if len(body) == 0 && strings.TrimSpace(contentType) == "" {
-			return "", false
+			return computeSyntheticBucket(clean), false
 		}
 		msgs, why := grpcWebMessages(contentType, body)
 		if why != allow {
@@ -180,7 +223,14 @@ func extractContractAddress(rawPath, contentType string, body []byte) (string, b
 				contract = c
 			}
 		}
-		return contract, false
+		if contract != "" {
+			return contract, false
+		}
+		return computeSyntheticBucket(clean), false
+	}
+
+	if bucket := computeSyntheticBucket(clean); bucket != "" {
+		return bucket, false
 	}
 
 	if strings.HasPrefix(clean, secretComputePrefix) {
@@ -391,7 +441,7 @@ func (cl *contractLimiter) acquireMany(addrs []string, maxConc int, rps float64,
 	type taken struct {
 		ce       *contractEntry
 		tokens   float64
-		concHeld bool
+		concHeld int
 	}
 	var applied []taken
 	rollback := func() {
@@ -399,14 +449,18 @@ func (cl *contractLimiter) acquireMany(addrs []string, maxConc int, rps float64,
 			if t.tokens > 0 {
 				t.ce.tokens += t.tokens
 			}
-			if t.concHeld && t.ce.inFlight > 0 {
-				t.ce.inFlight--
+			if t.concHeld > 0 {
+				t.ce.inFlight -= t.concHeld
+				if t.ce.inFlight < 0 {
+					t.ce.inFlight = 0
+				}
 			}
 		}
 	}
 
 	for _, addr := range order {
-		need := float64(counts[addr])
+		n := counts[addr]
+		need := float64(n)
 		ce := cl.entries[addr]
 		if ce == nil {
 			if len(cl.entries) >= cl.maxEntries {
@@ -428,7 +482,7 @@ func (cl *contractLimiter) acquireMany(addrs []string, maxConc int, rps float64,
 			ce.lastSeen = now
 		}
 
-		if maxConc > 0 && ce.inFlight >= maxConc {
+		if maxConc > 0 && ce.inFlight+n > maxConc {
 			rollback()
 			cl.mu.Unlock()
 			cl.rejected429.Add(1)
@@ -466,10 +520,10 @@ func (cl *contractLimiter) acquireMany(addrs []string, maxConc int, rps float64,
 			ce.hasBucket = false
 		}
 
-		concHeld := false
+		concHeld := 0
 		if maxConc > 0 {
-			ce.inFlight++
-			concHeld = true
+			ce.inFlight += n
+			concHeld = n
 		}
 		applied = append(applied, taken{ce: ce, tokens: spent, concHeld: concHeld})
 	}
@@ -484,8 +538,11 @@ func (cl *contractLimiter) acquireMany(addrs []string, maxConc int, rps float64,
 			cl.mu.Lock()
 			tnow := cl.now()
 			for _, t := range applied {
-				if t.concHeld && t.ce.inFlight > 0 {
-					t.ce.inFlight--
+				if t.concHeld > 0 {
+					t.ce.inFlight -= t.concHeld
+					if t.ce.inFlight < 0 {
+						t.ce.inFlight = 0
+					}
 					t.ce.lastSeen = tnow
 				}
 			}

@@ -502,6 +502,7 @@ type wsSession struct {
 	frameBurst  int
 	frameTokens float64
 	frameRefill time.Time
+	activeSubs  map[string]struct{}
 
 	clientMu        clientWriteLock
 	upMu            sync.Mutex
@@ -602,6 +603,33 @@ func (s *wsSession) nextReadDeadline(now time.Time) time.Time {
 		}
 	}
 	return dl
+}
+
+func (s *wsSession) applySubOps(ops []subOp) bool {
+	if len(ops) == 0 {
+		return true
+	}
+	next := make(map[string]struct{}, len(s.activeSubs)+len(ops))
+	for k := range s.activeSubs {
+		next[k] = struct{}{}
+	}
+	for _, op := range ops {
+		switch op.kind {
+		case subOpSubscribe:
+			if _, exists := next[op.query]; !exists {
+				if len(next) >= maxWSSubscriptionsPerSession {
+					return false
+				}
+				next[op.query] = struct{}{}
+			}
+		case subOpUnsubscribe:
+			delete(next, op.query)
+		case subOpUnsubscribeAll:
+			clear(next)
+		}
+	}
+	s.activeSubs = next
+	return true
 }
 
 func (s *wsSession) allowClientFrame() bool {
@@ -1281,6 +1309,12 @@ func (s *wsSession) clientToNode() {
 		}
 		if v.Reason == allow && hasReservedWSNonceID(v.IDs) {
 			v.Reason = reasonParse
+		}
+		if v.Reason == allow && v.HasABCIQuery && (v.Batch || len(v.IDs) != 1 || len(v.SubOps) > 0) {
+			v.Reason = reasonParse
+		}
+		if v.Reason == allow && len(v.SubOps) > 0 && !s.applySubOps(v.SubOps) {
+			v.Reason = reasonSubscribeCap
 		}
 		if v.Reason != allow {
 			s.g.wsBlocked.Add(1)

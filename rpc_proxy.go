@@ -414,11 +414,36 @@ func (g *Guard) checkUARateLimit(w http.ResponseWriter, r *http.Request) bool {
 
 // ---- client IP extraction -------------------------------------------------
 
+var ipv6Prefix64Mask = net.CIDRMask(64, 128)
+
+// normalizeIP unwraps IPv4-mapped IPv6 addresses to IPv4 and collapses
+// non-loopback IPv6 addresses to their /64 prefix for per-IP rate and slot
+// bucketing.
+func normalizeIP(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	if ip.IsLoopback() {
+		return ip.String()
+	}
+	return ip.Mask(ipv6Prefix64Mask).String()
+}
+
+func normalizeClientIP(raw string) string {
+	if ip := net.ParseIP(strings.TrimSpace(raw)); ip != nil {
+		return normalizeIP(ip)
+	}
+	return raw
+}
+
 func (g *Guard) clientIP(r *http.Request) string {
 	cfg := g.config()
 	peer := peerIP(r)
 	if !isTrusted(peer, cfg.trustedNets) {
-		return peer
+		return normalizeClientIP(peer)
 	}
 	if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
 		joined := strings.Join(xff, ",")
@@ -430,19 +455,19 @@ func (g *Guard) clientIP(r *http.Request) string {
 			}
 			ip := net.ParseIP(tok)
 			if ip == nil {
-				return peer
+				return normalizeClientIP(peer)
 			}
 			if !isTrusted(ip.String(), cfg.trustedNets) {
-				return ip.String()
+				return normalizeIP(ip)
 			}
 		}
 	}
 	if xri := r.Header.Get("X-Real-Ip"); xri != "" {
 		if ip := net.ParseIP(strings.TrimSpace(xri)); ip != nil {
-			return ip.String()
+			return normalizeIP(ip)
 		}
 	}
-	return peer
+	return normalizeClientIP(peer)
 }
 
 func peerIP(r *http.Request) string {
