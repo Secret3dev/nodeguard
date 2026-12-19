@@ -1,0 +1,502 @@
+package main
+
+// Per-contract concurrency and token-bucket rate limiter for compute queries.
+// Bounded memory: tracks at most maxEntries contracts with LRU + idle-TTL
+// eviction so spraying arbitrary contract addresses cannot grow memory.
+
+import (
+	"container/list"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net/url"
+	"path"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultMaxTrackedContracts = 4096
+	defaultContractIdleTTL     = 5 * time.Minute
+)
+
+// decodePathLenient undoes up to 3 layers of percent-encoding, falling back to
+// per-segment unescaping when an unrelated segment contains a malformed escape.
+func decodePathLenient(s string) string {
+	for i := 0; i < 3; i++ {
+		if d, err := url.PathUnescape(s); err == nil {
+			if d == s {
+				return s
+			}
+			s = d
+			continue
+		}
+		segs := strings.Split(s, "/")
+		changed := false
+		for j, seg := range segs {
+			if d, err := url.PathUnescape(seg); err == nil && d != seg {
+				segs[j] = d
+				changed = true
+			}
+		}
+		if !changed {
+			return s
+		}
+		s = strings.Join(segs, "/")
+	}
+	return s
+}
+
+// isContractAddr reports whether s looks like a normalized lowercase Bech32
+// contract address (<hrp>1<data>).
+func isContractAddr(s string) bool {
+	if len(s) < 9 || len(s) > 128 {
+		return false
+	}
+	sep := strings.IndexByte(s, '1')
+	if sep < 2 || sep > 16 {
+		return false
+	}
+	hrp := s[:sep]
+	data := s[sep+1:]
+	if len(data) < 6 || len(data) > 110 {
+		return false
+	}
+	for i := 0; i < len(hrp); i++ {
+		if hrp[i] < 'a' || hrp[i] > 'z' {
+			return false
+		}
+	}
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// isABCIComputePath reports whether an abci_query path targets a compute
+// query handler (e.g. /secret.compute.*, /compute.*, /compute/*, /secret/compute/*).
+func isABCIComputePath(p string) bool {
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(p))))
+	return strings.HasPrefix(clean, secretComputeDotPrefix) ||
+		strings.HasPrefix(clean, "/compute.") ||
+		clean == "/compute" || strings.HasPrefix(clean, computePrefix) ||
+		clean == "/secret/compute" || strings.HasPrefix(clean, secretComputePrefix)
+}
+
+// extractContractFromProtobuf decodes a protobuf compute query payload and
+// extracts the last singular field-1 (wire type 2) value (matching protobuf
+// last-value-wins semantics). Returns ok=false on malformed protobuf wire data.
+func extractContractFromProtobuf(data []byte) (string, bool) {
+	if len(data) == 0 {
+		return "", true
+	}
+	fields, ok := pbFields(data)
+	if !ok {
+		return "", false
+	}
+	var lastField1 string
+	hasField1 := false
+	for _, f := range fields {
+		if f.num == 1 && f.wire == 2 {
+			lastField1 = strings.ToLower(strings.TrimSpace(string(f.bytes)))
+			hasField1 = true
+		}
+	}
+	if hasField1 && isContractAddr(lastField1) {
+		return lastField1, true
+	}
+	return "", true
+}
+
+// decodeABCIData decodes an abci_query data argument (hex for CometBFT RPC,
+// base64 or 0x-hex for Cosmos REST).
+func decodeABCIData(raw string, preferHex bool) ([]byte, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var unquoted string
+		if json.Unmarshal([]byte(s), &unquoted) == nil {
+			s = strings.TrimSpace(unquoted)
+		} else {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		}
+	}
+	if s == "" {
+		return nil, true
+	}
+	if len(s) >= 2 && (strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) {
+		b, err := hex.DecodeString(s[2:])
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	}
+	if preferHex {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
+// extractContractAddress extracts and normalizes (lowercase) a Bech32 contract
+// address from REST compute paths (/compute/..., /secret/compute/...) or
+// gRPC-Web /secret.compute.* requests (protobuf field 1, last-value-wins).
+// Returns invalid=true when a gRPC-Web compute request is compressed or has an
+// unparseable frame/protobuf payload (callers must reject with 400).
+func extractContractAddress(rawPath, contentType string, body []byte) (string, bool) {
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	if strings.HasPrefix(clean, secretComputeDotPrefix) {
+		if len(body) == 0 && strings.TrimSpace(contentType) == "" {
+			return "", false
+		}
+		msgs, why := grpcWebMessages(contentType, body)
+		if why != allow {
+			return "", true
+		}
+		var contract string
+		for _, m := range msgs {
+			c, ok := extractContractFromProtobuf(m)
+			if !ok {
+				return "", true
+			}
+			if c != "" {
+				contract = c
+			}
+		}
+		return contract, false
+	}
+
+	if strings.HasPrefix(clean, secretComputePrefix) {
+		clean = strings.TrimPrefix(clean, "/secret")
+	}
+	if !strings.HasPrefix(clean, computePrefix) {
+		return "", false
+	}
+	segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	if len(segs) < 4 || segs[0] != "compute" || !strings.HasPrefix(segs[1], "v") {
+		return "", false
+	}
+	var cand string
+	switch segs[2] {
+	case "query", "contract", "contract_history", "info":
+		cand = segs[3]
+	case "code_hash":
+		if len(segs) >= 5 && segs[3] == "by_contract_address" {
+			cand = segs[4]
+		}
+	}
+	cand = strings.ToLower(strings.TrimSpace(decodePathLenient(cand)))
+	if isContractAddr(cand) {
+		return cand, false
+	}
+	return "", false
+}
+
+type contractEntry struct {
+	addr       string
+	inFlight   int
+	hasBucket  bool
+	tokens     float64
+	lastRefill time.Time
+	lastSeen   time.Time
+	lruElem    *list.Element
+}
+
+type contractLimiter struct {
+	mu         sync.Mutex
+	maxEntries int
+	idleTTL    time.Duration
+	entries    map[string]*contractEntry
+	lru        *list.List
+	now        func() time.Time
+
+	rejected429 atomic.Uint64
+	evictions   atomic.Uint64
+}
+
+func newContractLimiter(maxEntries int, idleTTL time.Duration) *contractLimiter {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxTrackedContracts
+	}
+	if idleTTL <= 0 {
+		idleTTL = defaultContractIdleTTL
+	}
+	return &contractLimiter{
+		maxEntries: maxEntries,
+		idleTTL:    idleTTL,
+		entries:    make(map[string]*contractEntry),
+		lru:        list.New(),
+		now:        time.Now,
+	}
+}
+
+func (cl *contractLimiter) pruneExpiredLocked(now time.Time, budget int) {
+	checked := 0
+	for e := cl.lru.Back(); e != nil && checked < budget; {
+		prev := e.Prev()
+		ce := e.Value.(*contractEntry)
+		if ce.inFlight == 0 && now.Sub(ce.lastSeen) > cl.idleTTL {
+			cl.lru.Remove(e)
+			delete(cl.entries, ce.addr)
+			cl.evictions.Add(1)
+		}
+		checked++
+		e = prev
+	}
+}
+
+func (cl *contractLimiter) evictOneIdleLocked() bool {
+	for e := cl.lru.Back(); e != nil; e = e.Prev() {
+		ce := e.Value.(*contractEntry)
+		if ce.inFlight == 0 {
+			cl.lru.Remove(e)
+			delete(cl.entries, ce.addr)
+			cl.evictions.Add(1)
+			return true
+		}
+	}
+	return false
+}
+
+// acquire checks both per-contract concurrency and per-contract RPS limits.
+// When allowed, returns a non-nil release func if a concurrency slot was taken.
+// When denied, returns (nil, false).
+func (cl *contractLimiter) acquire(addr string, maxConc int, rps float64, burst int) (func(), bool) {
+	if addr == "" || (maxConc <= 0 && rps <= 0) {
+		return nil, true
+	}
+
+	cl.mu.Lock()
+	now := cl.now()
+	cl.pruneExpiredLocked(now, 4)
+
+	ce := cl.entries[addr]
+	if ce == nil {
+		if len(cl.entries) >= cl.maxEntries {
+			if !cl.evictOneIdleLocked() {
+				cl.mu.Unlock()
+				cl.rejected429.Add(1)
+				return nil, false
+			}
+		}
+		ce = &contractEntry{
+			addr:     addr,
+			lastSeen: now,
+		}
+		ce.lruElem = cl.lru.PushFront(ce)
+		cl.entries[addr] = ce
+	} else {
+		cl.lru.MoveToFront(ce.lruElem)
+		ce.lastSeen = now
+	}
+
+	if maxConc > 0 && ce.inFlight >= maxConc {
+		cl.mu.Unlock()
+		cl.rejected429.Add(1)
+		return nil, false
+	}
+
+	if rps > 0 {
+		if burst < 1 {
+			burst = 1
+		}
+		if !ce.hasBucket {
+			ce.tokens = float64(burst)
+			ce.lastRefill = now
+			ce.hasBucket = true
+		} else {
+			if elapsed := now.Sub(ce.lastRefill).Seconds(); elapsed > 0 {
+				ce.tokens += elapsed * rps
+			}
+			if ce.tokens > float64(burst) {
+				ce.tokens = float64(burst)
+			}
+			ce.lastRefill = now
+		}
+		if ce.tokens < 1.0 {
+			cl.mu.Unlock()
+			cl.rejected429.Add(1)
+			return nil, false
+		}
+		ce.tokens -= 1.0
+	} else {
+		ce.hasBucket = false
+	}
+
+	if maxConc > 0 {
+		ce.inFlight++
+		cl.mu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				cl.mu.Lock()
+				if ce.inFlight > 0 {
+					ce.inFlight--
+				}
+				ce.lastSeen = cl.now()
+				cl.mu.Unlock()
+			})
+		}, true
+	}
+
+	cl.mu.Unlock()
+	return nil, true
+}
+
+// acquireMany enforces per-contract concurrency and per-call token-bucket rate
+// limits across a list of contract addresses (e.g. a JSON-RPC batch). Duplicate
+// occurrences of the same contract in one batch each consume a rate token. On
+// any denial, all tentatively consumed tokens and concurrency slots are rolled
+// back cleanly.
+func (cl *contractLimiter) acquireMany(addrs []string, maxConc int, rps float64, burst int) (func(), bool) {
+	if len(addrs) == 0 || (maxConc <= 0 && rps <= 0) {
+		return nil, true
+	}
+	counts := make(map[string]int, len(addrs))
+	order := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a == "" {
+			continue
+		}
+		if counts[a] == 0 {
+			order = append(order, a)
+		}
+		counts[a]++
+	}
+	if len(order) == 0 {
+		return nil, true
+	}
+
+	cl.mu.Lock()
+	now := cl.now()
+	cl.pruneExpiredLocked(now, 4)
+
+	type taken struct {
+		ce       *contractEntry
+		tokens   float64
+		concHeld bool
+	}
+	var applied []taken
+	rollback := func() {
+		for _, t := range applied {
+			if t.tokens > 0 {
+				t.ce.tokens += t.tokens
+			}
+			if t.concHeld && t.ce.inFlight > 0 {
+				t.ce.inFlight--
+			}
+		}
+	}
+
+	for _, addr := range order {
+		need := float64(counts[addr])
+		ce := cl.entries[addr]
+		if ce == nil {
+			if len(cl.entries) >= cl.maxEntries {
+				if !cl.evictOneIdleLocked() {
+					rollback()
+					cl.mu.Unlock()
+					cl.rejected429.Add(1)
+					return nil, false
+				}
+			}
+			ce = &contractEntry{
+				addr:     addr,
+				lastSeen: now,
+			}
+			ce.lruElem = cl.lru.PushFront(ce)
+			cl.entries[addr] = ce
+		} else {
+			cl.lru.MoveToFront(ce.lruElem)
+			ce.lastSeen = now
+		}
+
+		if maxConc > 0 && ce.inFlight >= maxConc {
+			rollback()
+			cl.mu.Unlock()
+			cl.rejected429.Add(1)
+			return nil, false
+		}
+
+		var spent float64
+		if rps > 0 {
+			effBurst := burst
+			if effBurst < 1 {
+				effBurst = 1
+			}
+			if !ce.hasBucket {
+				ce.tokens = float64(effBurst)
+				ce.lastRefill = now
+				ce.hasBucket = true
+			} else {
+				if elapsed := now.Sub(ce.lastRefill).Seconds(); elapsed > 0 {
+					ce.tokens += elapsed * rps
+				}
+				if ce.tokens > float64(effBurst) {
+					ce.tokens = float64(effBurst)
+				}
+				ce.lastRefill = now
+			}
+			if ce.tokens < need {
+				rollback()
+				cl.mu.Unlock()
+				cl.rejected429.Add(1)
+				return nil, false
+			}
+			ce.tokens -= need
+			spent = need
+		} else {
+			ce.hasBucket = false
+		}
+
+		concHeld := false
+		if maxConc > 0 {
+			ce.inFlight++
+			concHeld = true
+		}
+		applied = append(applied, taken{ce: ce, tokens: spent, concHeld: concHeld})
+	}
+	cl.mu.Unlock()
+
+	if maxConc <= 0 {
+		return nil, true
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cl.mu.Lock()
+			tnow := cl.now()
+			for _, t := range applied {
+				if t.concHeld && t.ce.inFlight > 0 {
+					t.ce.inFlight--
+					t.ce.lastSeen = tnow
+				}
+			}
+			cl.mu.Unlock()
+		})
+	}, true
+}
+
+func (cl *contractLimiter) stats() (tracked int, rejected429 uint64) {
+	cl.mu.Lock()
+	tracked = len(cl.entries)
+	cl.mu.Unlock()
+	return tracked, cl.rejected429.Load()
+}

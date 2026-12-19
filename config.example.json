@@ -21,9 +21,22 @@
     "per_node_max": 5,
     "queue_max": 64,
     "queue_timeout_ms": 12000,
+    "backend_timeout_ms": 30000,
+    "per_contract_max": 0,
+    "per_contract_rps": 0,
+    "per_contract_burst": 0
+  },
+
+  "abci": {
+    "per_node_max": 4,
+    "queue_max": 64,
+    "queue_timeout_ms": 12000,
     "backend_timeout_ms": 30000
   },
 
+  "ua_rate_limits": [],
+
   "health_interval_ms": 10000,
-  "health_timeout_ms": 3000
+  "health_timeout_ms": 3000,
+  "health_fail_threshold": 3
 }

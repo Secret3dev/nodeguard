@@ -30,8 +30,10 @@ func main() {
 		log.Fatalf("%s: %v", *cfgPath, err)
 	}
 	if *check {
-		fmt.Printf("ok: rpc_listen=%s lcd_listen=%s rpc_backends=%d lcd_backends=%d ws_per_ip=%d ws_max=%d per_node_max=%d\n",
-			cfg.rpcListen, cfg.lcdListen, len(cfg.rpcBackends), len(cfg.lcdBackends), cfg.wsPerIP, cfg.wsMax, cfg.perNodeMax)
+		fmt.Printf("ok: rpc_listen=%s lcd_listen=%s rpc_backends=%d lcd_backends=%d pools=%d hosts=%d ws_per_ip=%d ws_max=%d per_node_max=%d abci_per_node_max=%d ua_rules=%d health_fail_threshold=%d\n",
+			cfg.rpcListen, cfg.lcdListen, len(cfg.rpcBackends), len(cfg.lcdBackends),
+			len(cfg.pools), len(cfg.hosts), cfg.wsPerIP, cfg.wsMax,
+			cfg.perNodeMax, cfg.abci.perNodeMax, len(cfg.uaRules), cfg.healthFailThreshold)
 		return
 	}
 
@@ -97,8 +99,10 @@ func main() {
 		_ = lcdSrv.Shutdown(shut)
 	}()
 
-	log.Printf("RPC listening on %s (%d backends)", cfg.rpcListen, len(cfg.rpcBackends))
-	log.Printf("LCD listening on %s (%d backends, per_node_max=%d)", cfg.lcdListen, len(cfg.lcdBackends), cfg.perNodeMax)
+	log.Printf("RPC listening on %s (%d default backends, %d named pools, abci_per_node_max=%d)",
+		cfg.rpcListen, len(cfg.rpcBackends), len(cfg.pools), cfg.abci.perNodeMax)
+	log.Printf("LCD listening on %s (%d default backends, per_node_max=%d, health_fail_threshold=%d)",
+		cfg.lcdListen, len(cfg.lcdBackends), cfg.perNodeMax, cfg.healthFailThreshold)
 
 	errc := make(chan error, 2)
 	go func() { errc <- rpcSrv.Serve(rpcLn) }()
