@@ -67,8 +67,138 @@ func isDialError(err error) bool {
 	return false
 }
 
+func physicalNodeHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
+// computeHostPool coordinates physical-node compute concurrency slots across
+// LCD compute queries, RPC abci_query compute queries, and WebSocket
+// abci_query compute queries sharing the same physical host (url.Hostname()).
+type computeHostPool struct {
+	mu       sync.Mutex
+	inFlight map[string]int
+	nextSeq  uint64
+	gates    []*nodeGate
+}
+
+func newComputeHostPool() *computeHostPool {
+	return &computeHostPool{
+		inFlight: map[string]int{},
+	}
+}
+
+func (hp *computeHostPool) register(ng *nodeGate) {
+	if hp == nil || ng == nil {
+		return
+	}
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	for _, g := range hp.gates {
+		if g == ng {
+			return
+		}
+	}
+	hp.gates = append(hp.gates, ng)
+}
+
+func (hp *computeHostPool) unregister(ng *nodeGate) {
+	if hp == nil || ng == nil {
+		return
+	}
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	for i, g := range hp.gates {
+		if g == ng {
+			hp.gates = append(hp.gates[:i], hp.gates[i+1:]...)
+			return
+		}
+	}
+}
+
+func (hp *computeHostPool) hostLoadLocked(host string) int {
+	if hp == nil || host == "" {
+		return 0
+	}
+	return hp.inFlight[host]
+}
+
+func (hp *computeHostPool) incLocked(host string) {
+	if hp == nil || host == "" {
+		return
+	}
+	hp.inFlight[host]++
+}
+
+func (hp *computeHostPool) decLocked(host string) {
+	if hp == nil || host == "" {
+		return
+	}
+	hp.inFlight[host]--
+	if hp.inFlight[host] <= 0 {
+		delete(hp.inFlight, host)
+	}
+}
+
+func (hp *computeHostPool) nextWaiterSeqLocked() uint64 {
+	hp.nextSeq++
+	return hp.nextSeq
+}
+
+func (hp *computeHostPool) dispatchAllLocked() {
+	if hp == nil {
+		return
+	}
+	for {
+		var bestGate *nodeGate
+		var bestElem *list.Element
+		var bestBackend *gatedBackend
+		var bestSeq uint64
+		progressed := false
+
+		for _, ng := range hp.gates {
+			if ng.failUnavailableWaitersLocked() {
+				progressed = true
+			}
+			elem, b, seq := ng.peekDispatchableLocked()
+			if elem != nil && (bestGate == nil || seq < bestSeq) {
+				bestGate = ng
+				bestElem = elem
+				bestBackend = b
+				bestSeq = seq
+			}
+		}
+		if bestGate != nil {
+			bestGate.grantWaiterLocked(bestElem, bestBackend)
+			progressed = true
+		}
+		if !progressed {
+			return
+		}
+	}
+}
+
+func (hp *computeHostPool) snapshot() map[string]int {
+	if hp == nil {
+		return nil
+	}
+	hp.mu.Lock()
+	defer hp.mu.Unlock()
+	if len(hp.inFlight) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(hp.inFlight))
+	for k, v := range hp.inFlight {
+		out[k] = v
+	}
+	return out
+}
+
 type gatedBackend struct {
 	key    string
+	host   string
 	target *url.URL
 
 	name      string
@@ -88,11 +218,13 @@ type gateGrant struct {
 }
 
 type gateWaiter struct {
-	ch       chan gateGrant
-	elem     *list.Element
-	capLimit int
-	exclude  map[string]bool
-	pinKey   string
+	ch         chan gateGrant
+	elem       *list.Element
+	capLimit   int
+	computeCap int
+	exclude    map[string]bool
+	pinKey     string
+	seq        uint64
 }
 
 type gateLimits struct {
@@ -102,27 +234,60 @@ type gateLimits struct {
 }
 
 // nodeGate is the reusable per-node bounded concurrency + FIFO queue engine.
+// When attached to a computeHostPool, compute-targeted acquires share the
+// physical-host concurrency cap and global FIFO dispatch across gates.
 type nodeGate struct {
-	mu     sync.Mutex
-	limits gateLimits
-	active []*gatedBackend
-	all    map[string]*gatedBackend
-	queue  *list.List
+	mu       sync.Mutex
+	hostPool *computeHostPool
+	limits   gateLimits
+	active   []*gatedBackend
+	all      map[string]*gatedBackend
+	queue    *list.List
+	localSeq uint64
 
 	rejected429 atomic.Uint64
 	rejected503 atomic.Uint64
 }
 
-func newNodeGate(lim gateLimits) *nodeGate {
-	return &nodeGate{
-		limits: lim,
-		all:    map[string]*gatedBackend{},
-		queue:  list.New(),
+func newNodeGate(lim gateLimits, hostPool *computeHostPool) *nodeGate {
+	ng := &nodeGate{
+		hostPool: hostPool,
+		limits:   lim,
+		all:      map[string]*gatedBackend{},
+		queue:    list.New(),
 	}
+	if hostPool != nil {
+		hostPool.register(ng)
+	}
+	return ng
+}
+
+func (ng *nodeGate) lock() {
+	if ng.hostPool != nil {
+		ng.hostPool.mu.Lock()
+		return
+	}
+	ng.mu.Lock()
+}
+
+func (ng *nodeGate) unlock() {
+	if ng.hostPool != nil {
+		ng.hostPool.mu.Unlock()
+		return
+	}
+	ng.mu.Unlock()
+}
+
+func (ng *nodeGate) nextSeqLocked() uint64 {
+	if ng.hostPool != nil {
+		return ng.hostPool.nextWaiterSeqLocked()
+	}
+	ng.localSeq++
+	return ng.localSeq
 }
 
 func (ng *nodeGate) applyConfigAndBackends(lim gateLimits, backends []*parsedBackend, defaultHealthy bool, knownHealth map[string]bool) {
-	ng.mu.Lock()
+	ng.lock()
 	ng.limits = lim
 	seen := map[*gatedBackend]bool{}
 	next := make([]*gatedBackend, 0, len(backends))
@@ -136,7 +301,12 @@ func (ng *nodeGate) applyConfigAndBackends(lim gateLimits, backends []*parsedBac
 					h = kh
 				}
 			}
-			b = &gatedBackend{key: key, target: spec.url, healthy: h}
+			b = &gatedBackend{
+				key:     key,
+				host:    physicalNodeHost(spec.url),
+				target:  spec.url,
+				healthy: h,
+			}
 			ng.all[key] = b
 		} // else: existing backend retains its healthy status across reload
 		b.name = spec.name
@@ -156,8 +326,12 @@ func (ng *nodeGate) applyConfigAndBackends(lim gateLimits, backends []*parsedBac
 		}
 	}
 	ng.active = next
-	ng.dispatchLocked()
-	ng.mu.Unlock()
+	if ng.hostPool != nil {
+		ng.hostPool.dispatchAllLocked()
+	} else {
+		ng.dispatchLocked()
+	}
+	ng.unlock()
 }
 
 func (ng *nodeGate) effectiveCapLocked(capLimit int) int {
@@ -198,13 +372,25 @@ func (ng *nodeGate) healthyForLocked(exclude map[string]bool, pinKey string) int
 	return n
 }
 
-func (ng *nodeGate) pickLocked(capLimit int, exclude map[string]bool, pinKey string) *gatedBackend {
+func (ng *nodeGate) pickLocked(capLimit, computeCap int, exclude map[string]bool, pinKey string) *gatedBackend {
 	effCap := ng.effectiveCapLocked(capLimit)
+	if computeCap > 0 && ng.hostPool == nil && computeCap < effCap {
+		effCap = computeCap
+	}
 	var best *gatedBackend
+	bestLoad := 0
 	ties := 0
 	for _, b := range ng.active {
 		if !b.healthy || b.inFlight >= effCap {
 			continue
+		}
+		load := b.inFlight
+		if computeCap > 0 && ng.hostPool != nil {
+			hLoad := ng.hostPool.hostLoadLocked(b.host)
+			if hLoad >= computeCap {
+				continue
+			}
+			load = hLoad
 		}
 		if pinKey != "" {
 			if b.key == pinKey {
@@ -216,9 +402,9 @@ func (ng *nodeGate) pickLocked(capLimit int, exclude map[string]bool, pinKey str
 			continue
 		}
 		switch {
-		case best == nil || b.inFlight < best.inFlight:
-			best, ties = b, 1
-		case b.inFlight == best.inFlight:
+		case best == nil || load < bestLoad || (load == bestLoad && b.inFlight < best.inFlight):
+			best, bestLoad, ties = b, load, 1
+		case load == bestLoad && b.inFlight == best.inFlight:
 			ties++
 			if rand.IntN(ties) == 0 {
 				best = b
@@ -228,10 +414,11 @@ func (ng *nodeGate) pickLocked(capLimit int, exclude map[string]bool, pinKey str
 	return best
 }
 
-func (ng *nodeGate) dispatchLocked() {
+func (ng *nodeGate) failUnavailableWaitersLocked() bool {
 	if ng.queue.Len() == 0 {
-		return
+		return false
 	}
+	removed := false
 	for e := ng.queue.Front(); e != nil; {
 		next := e.Next()
 		w := e.Value.(*gateWaiter)
@@ -240,64 +427,118 @@ func (ng *nodeGate) dispatchLocked() {
 			w.elem = nil
 			w.ch <- gateGrant{status: http.StatusServiceUnavailable}
 			ng.rejected503.Add(1)
-			e = next
-			continue
-		}
-		b := ng.pickLocked(w.capLimit, w.exclude, w.pinKey)
-		if b != nil {
-			ng.queue.Remove(e)
-			w.elem = nil
-			b.inFlight++
-			w.ch <- gateGrant{b: b}
-			e = next
-			continue
-		}
-		// Preserve strict FIFO ordering for unconstrained waiters.
-		if w.capLimit == 0 && len(w.exclude) == 0 && w.pinKey == "" {
-			return
+			removed = true
 		}
 		e = next
+	}
+	return removed
+}
+
+func (ng *nodeGate) peekDispatchableLocked() (*list.Element, *gatedBackend, uint64) {
+	if ng.queue.Len() == 0 {
+		return nil, nil, 0
+	}
+	blockedPlain := false
+	blockedCompute := false
+	for e := ng.queue.Front(); e != nil; e = e.Next() {
+		w := e.Value.(*gateWaiter)
+		isCompute := w.computeCap > 0
+		unconstrained := w.capLimit == 0 && len(w.exclude) == 0 && w.pinKey == ""
+		if unconstrained && !isCompute && blockedPlain {
+			continue
+		}
+		if unconstrained && isCompute && blockedCompute {
+			continue
+		}
+		if b := ng.pickLocked(w.capLimit, w.computeCap, w.exclude, w.pinKey); b != nil {
+			return e, b, w.seq
+		}
+		if unconstrained {
+			if isCompute {
+				blockedCompute = true
+			} else {
+				blockedPlain = true
+			}
+			if blockedPlain && blockedCompute {
+				return nil, nil, 0
+			}
+		}
+	}
+	return nil, nil, 0
+}
+
+func (ng *nodeGate) grantWaiterLocked(e *list.Element, b *gatedBackend) {
+	w := e.Value.(*gateWaiter)
+	ng.queue.Remove(e)
+	w.elem = nil
+	b.inFlight++
+	if w.computeCap > 0 && ng.hostPool != nil {
+		ng.hostPool.incLocked(b.host)
+	}
+	w.ch <- gateGrant{b: b}
+}
+
+func (ng *nodeGate) dispatchLocked() {
+	for {
+		ng.failUnavailableWaitersLocked()
+		e, b, _ := ng.peekDispatchableLocked()
+		if e == nil {
+			return
+		}
+		ng.grantWaiterLocked(e, b)
 	}
 }
 
 func (ng *nodeGate) acquire(ctx context.Context) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, 0, nil, "")
+	return ng.acquireWithOptions(ctx, 0, 0, nil, "")
 }
 
 func (ng *nodeGate) acquireExcluding(ctx context.Context, capLimit int, exclude map[string]bool) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, capLimit, exclude, "")
+	return ng.acquireWithOptions(ctx, capLimit, 0, exclude, "")
+}
+
+func (ng *nodeGate) acquireExcludingCompute(ctx context.Context, computeCap int, exclude map[string]bool) (*gatedBackend, int) {
+	return ng.acquireWithOptions(ctx, 0, computeCap, exclude, "")
 }
 
 func (ng *nodeGate) acquireForBackend(ctx context.Context, pinKey string, capLimit int) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, capLimit, nil, pinKey)
+	return ng.acquireWithOptions(ctx, capLimit, 0, nil, pinKey)
 }
 
-func (ng *nodeGate) hasNormalWaiterLocked() bool {
+func (ng *nodeGate) acquireForBackendCompute(ctx context.Context, pinKey string, computeCap int) (*gatedBackend, int) {
+	return ng.acquireWithOptions(ctx, 0, computeCap, nil, pinKey)
+}
+
+func (ng *nodeGate) hasBlockingWaiterLocked(isCompute bool) bool {
 	for e := ng.queue.Front(); e != nil; e = e.Next() {
 		w := e.Value.(*gateWaiter)
-		if w.capLimit == 0 && len(w.exclude) == 0 && w.pinKey == "" {
+		if w.capLimit == 0 && len(w.exclude) == 0 && w.pinKey == "" && (w.computeCap > 0) == isCompute {
 			return true
 		}
 	}
 	return false
 }
 
-func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit int, exclude map[string]bool, pinKey string) (*gatedBackend, int) {
-	ng.mu.Lock()
+func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit, computeCap int, exclude map[string]bool, pinKey string) (*gatedBackend, int) {
+	ng.lock()
 	if ng.healthyForLocked(exclude, pinKey) == 0 {
-		ng.mu.Unlock()
+		ng.unlock()
 		ng.rejected503.Add(1)
 		return nil, http.StatusServiceUnavailable
 	}
-	if !ng.hasNormalWaiterLocked() || pinKey != "" || len(exclude) > 0 {
-		if b := ng.pickLocked(capLimit, exclude, pinKey); b != nil {
+	isCompute := computeCap > 0
+	if !ng.hasBlockingWaiterLocked(isCompute) || pinKey != "" || len(exclude) > 0 {
+		if b := ng.pickLocked(capLimit, computeCap, exclude, pinKey); b != nil {
 			b.inFlight++
-			ng.mu.Unlock()
+			if isCompute && ng.hostPool != nil {
+				ng.hostPool.incLocked(b.host)
+			}
+			ng.unlock()
 			return b, 0
 		}
 	}
 	if ng.queue.Len() >= ng.limits.queueMax {
-		ng.mu.Unlock()
+		ng.unlock()
 		ng.rejected429.Add(1)
 		return nil, http.StatusTooManyRequests
 	}
@@ -309,14 +550,16 @@ func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit int, exclud
 		}
 	}
 	w := &gateWaiter{
-		ch:       make(chan gateGrant, 1),
-		capLimit: capLimit,
-		exclude:  exclCopy,
-		pinKey:   pinKey,
+		ch:         make(chan gateGrant, 1),
+		capLimit:   capLimit,
+		computeCap: computeCap,
+		exclude:    exclCopy,
+		pinKey:     pinKey,
+		seq:        ng.nextSeqLocked(),
 	}
 	w.elem = ng.queue.PushBack(w)
 	wait := ng.limits.queueTimeout
-	ng.mu.Unlock()
+	ng.unlock()
 
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -329,61 +572,80 @@ func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit int, exclud
 	case <-ctx.Done():
 		status = 499
 	}
-	ng.mu.Lock()
+	ng.lock()
 	if w.elem != nil {
 		ng.queue.Remove(w.elem)
 		w.elem = nil
-		ng.mu.Unlock()
+		ng.unlock()
 		if status == http.StatusTooManyRequests {
 			ng.rejected429.Add(1)
 		}
 		return nil, status
 	}
-	ng.mu.Unlock()
+	ng.unlock()
 	gr := <-w.ch
 	if gr.b != nil && status == 499 {
-		ng.release(gr.b)
+		ng.releaseWithCompute(gr.b, isCompute)
 		return nil, 499
 	}
 	return gr.b, gr.status
 }
 
 func (ng *nodeGate) release(b *gatedBackend) {
-	ng.mu.Lock()
+	ng.releaseWithCompute(b, false)
+}
+
+func (ng *nodeGate) releaseWithCompute(b *gatedBackend, isCompute bool) {
+	ng.lock()
 	b.inFlight--
 	if b.inFlight < 0 {
 		b.inFlight = 0
 	}
+	if isCompute && ng.hostPool != nil {
+		ng.hostPool.decLocked(b.host)
+	}
 	if !b.active && b.inFlight == 0 && ng.all[b.key] == b {
 		delete(ng.all, b.key)
 	}
-	ng.dispatchLocked()
-	ng.mu.Unlock()
+	if isCompute && ng.hostPool != nil {
+		ng.hostPool.dispatchAllLocked()
+	} else {
+		ng.dispatchLocked()
+	}
+	ng.unlock()
 }
 
 func (ng *nodeGate) applyHealth(results map[string]bool) {
-	ng.mu.Lock()
-	defer ng.mu.Unlock()
+	ng.lock()
+	defer ng.unlock()
 	for _, b := range ng.active {
 		if ok, found := results[b.key]; found {
 			b.healthy = ok
 		}
 	}
-	ng.dispatchLocked()
-}
-
-func (ng *nodeGate) markUnhealthy(key string) {
-	ng.mu.Lock()
-	defer ng.mu.Unlock()
-	if b := ng.all[key]; b != nil && b.healthy {
-		b.healthy = false
+	if ng.hostPool != nil {
+		ng.hostPool.dispatchAllLocked()
+	} else {
 		ng.dispatchLocked()
 	}
 }
 
+func (ng *nodeGate) markUnhealthy(key string) {
+	ng.lock()
+	defer ng.unlock()
+	if b := ng.all[key]; b != nil && b.healthy {
+		b.healthy = false
+		if ng.hostPool != nil {
+			ng.hostPool.dispatchAllLocked()
+		} else {
+			ng.dispatchLocked()
+		}
+	}
+}
+
 func (ng *nodeGate) empty() bool {
-	ng.mu.Lock()
-	defer ng.mu.Unlock()
+	ng.lock()
+	defer ng.unlock()
 	return len(ng.all) == 0 && len(ng.active) == 0
 }
 
@@ -411,8 +673,8 @@ type GateSnapshot struct {
 }
 
 func (ng *nodeGate) snapshot() GateSnapshot {
-	ng.mu.Lock()
-	defer ng.mu.Unlock()
+	ng.lock()
+	defer ng.unlock()
 	s := GateSnapshot{
 		PerNodeMax:      ng.limits.perNodeMax,
 		QueueMax:        ng.limits.queueMax,
@@ -472,6 +734,10 @@ type ComputeGate struct {
 }
 
 func newComputeGate(g *Guard, poolName string, pc parsedCompute) *ComputeGate {
+	var hostPool *computeHostPool
+	if g != nil {
+		hostPool = g.computeHosts
+	}
 	cg := &ComputeGate{
 		guard:    g,
 		poolName: poolName,
@@ -480,12 +746,16 @@ func newComputeGate(g *Guard, poolName string, pc parsedCompute) *ComputeGate {
 			perNodeMax:   pc.perNodeMax,
 			queueMax:     pc.queueMax,
 			queueTimeout: pc.queueTimeout,
-		}),
+		}, hostPool),
 		contracts: newContractLimiter(defaultMaxTrackedContracts, defaultContractIdleTTL),
+	}
+	dialFn := (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	if g != nil {
+		dialFn = g.dial
 	}
 	transport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           dialFn,
 		MaxIdleConns:          512,
 		MaxIdleConnsPerHost:   HardPerNodeCap * 2,
 		IdleConnTimeout:       90 * time.Second,
@@ -574,7 +844,7 @@ func (cg *ComputeGate) proxyError(w http.ResponseWriter, r *http.Request, err er
 }
 
 func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Request, body []byte, b *gatedBackend, timeout time.Duration, canRetry bool) (served, retryable bool) {
-	defer cg.ng.release(b)
+	defer cg.ng.releaseWithCompute(b, true)
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	if rc := http.NewResponseController(w); rc != nil {
@@ -609,7 +879,7 @@ func (cg *ComputeGate) ServeCompute(w http.ResponseWriter, r *http.Request, body
 	var exclude map[string]bool
 	hadDialFail := false
 	for attempt := 0; attempt < maxDialFailoverTries; attempt++ {
-		b, status := cg.ng.acquireExcluding(r.Context(), 0, exclude)
+		b, status := cg.ng.acquireExcludingCompute(r.Context(), pc.perNodeMax, exclude)
 		switch status {
 		case 0:
 		case http.StatusTooManyRequests:
@@ -709,6 +979,10 @@ type ABCIGate struct {
 }
 
 func newABCIGate(g *Guard, poolName string, pa parsedABCI) *ABCIGate {
+	var hostPool *computeHostPool
+	if g != nil {
+		hostPool = g.computeHosts
+	}
 	return &ABCIGate{
 		guard:    g,
 		poolName: poolName,
@@ -717,7 +991,7 @@ func newABCIGate(g *Guard, poolName string, pa parsedABCI) *ABCIGate {
 			perNodeMax:   pa.perNodeMax,
 			queueMax:     pa.queueMax,
 			queueTimeout: pa.queueTimeout,
-		}),
+		}, hostPool),
 	}
 }
 
@@ -760,12 +1034,24 @@ func (ag *ABCIGate) acquireExcluding(ctx context.Context, capLimit int, exclude 
 	return ag.ng.acquireExcluding(ctx, capLimit, exclude)
 }
 
+func (ag *ABCIGate) acquireExcludingCompute(ctx context.Context, computeCap int, exclude map[string]bool) (*gatedBackend, int) {
+	return ag.ng.acquireExcludingCompute(ctx, computeCap, exclude)
+}
+
 func (ag *ABCIGate) acquireForBackend(ctx context.Context, pinKey string, capLimit int) (*gatedBackend, int) {
 	return ag.ng.acquireForBackend(ctx, pinKey, capLimit)
 }
 
+func (ag *ABCIGate) acquireForBackendCompute(ctx context.Context, pinKey string, computeCap int) (*gatedBackend, int) {
+	return ag.ng.acquireForBackendCompute(ctx, pinKey, computeCap)
+}
+
 func (ag *ABCIGate) release(b *gatedBackend) {
 	ag.ng.release(b)
+}
+
+func (ag *ABCIGate) releaseCompute(b *gatedBackend, isCompute bool) {
+	ag.ng.releaseWithCompute(b, isCompute)
 }
 
 func (ag *ABCIGate) snapshot() GateSnapshot {

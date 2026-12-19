@@ -16,6 +16,10 @@
 
   "ws_per_ip": 16,
   "ws_max": 1024,
+  "ws_msgs_per_sec": 60,
+  "ws_msgs_burst": 120,
+  "ws_app_idle_timeout_ms": 900000,
+  "max_inflight_body_bytes": 268435456,
 
   "compute": {
     "per_node_max": 5,

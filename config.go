@@ -18,10 +18,16 @@ const (
 	maxPools     = 64
 	maxHosts     = 256
 
-	defaultWSPerIP   = 16
-	defaultWSMax     = 1024
-	defaultRPCListen = "127.0.0.1:18657"
-	defaultLCDListen = "127.0.0.1:18317"
+	defaultWSPerIP              = 16
+	defaultWSMax                = 1024
+	defaultWSMsgsPerSec         = 60.0
+	defaultWSMsgsBurst          = 120
+	defaultWSAppIdleTimeoutMS   = 15 * 60 * 1000 // 15 minutes without application frames
+	maxWSAppIdleTimeoutMS       = 24 * 60 * 60 * 1000
+	defaultMaxInflightBodyBytes = int64(256 << 20) // 256 MiB global in-flight body budget
+	maxMaxInflightBodyBytes     = int64(16 << 30)  // 16 GiB upper bound
+	defaultRPCListen            = "127.0.0.1:18657"
+	defaultLCDListen            = "127.0.0.1:18317"
 
 	HardPerNodeCap          = 6
 	defaultPerNodeMax       = 5
@@ -39,10 +45,10 @@ const (
 	minHealthFailThreshold     = 1
 	maxHealthFailThreshold     = 10
 
-	maxPerContractMax   = 1000
-	maxRateLimitRPS     = 100000.0
-	maxRateLimitBurst   = 100000
-	maxUARateLimitRules = 64
+	maxPerContractMax    = 1000
+	maxRateLimitRPS      = 100000.0
+	maxRateLimitBurst    = 100000
+	maxUARateLimitRules  = 64
 	maxUAPatternsPerRule = 64
 	maxUAHostsPerRule    = 64
 )
@@ -81,14 +87,17 @@ type PoolConfig struct {
 	LCDBackends []BackendEntry `json:"lcd_backends"`
 	Compute     *ComputeConfig `json:"compute,omitempty"`
 	ABCI        *ABCIConfig    `json:"abci,omitempty"`
+	WSMax       int            `json:"ws_max,omitempty"`
+	WSPerIP     int            `json:"ws_per_ip,omitempty"`
 }
 
 // HostConfig maps a public Host header to a named pool and per-host options.
 // Unmarshals from either a JSON string ("pool-name") or an object
-// ({"pool": "pool-name", "exempt_ws_per_ip": true}).
+// ({"pool": "pool-name", "exempt_ws_per_ip": true, "ws_per_ip": 128}).
 type HostConfig struct {
 	Pool          string `json:"pool"`
 	ExemptWSPerIP bool   `json:"exempt_ws_per_ip"`
+	WSPerIP       int    `json:"ws_per_ip,omitempty"`
 }
 
 func (h *HostConfig) UnmarshalJSON(data []byte) error {
@@ -107,13 +116,18 @@ func (h *HostConfig) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Pool          string `json:"pool"`
 		ExemptWSPerIP bool   `json:"exempt_ws_per_ip"`
+		WSPerIP       int    `json:"ws_per_ip,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&raw); err != nil {
 		return err
 	}
-	*h = HostConfig{Pool: strings.TrimSpace(raw.Pool), ExemptWSPerIP: raw.ExemptWSPerIP}
+	*h = HostConfig{
+		Pool:          strings.TrimSpace(raw.Pool),
+		ExemptWSPerIP: raw.ExemptWSPerIP,
+		WSPerIP:       raw.WSPerIP,
+	}
 	return nil
 }
 
@@ -131,18 +145,22 @@ type UARateLimitRule struct {
 
 // Config is the JSON config file.
 type Config struct {
-	RPCListen      string                `json:"rpc_listen"`
-	LCDListen      string                `json:"lcd_listen"`
-	RPCBackends    []BackendEntry        `json:"rpc_backends"`
-	LCDBackends    []BackendEntry        `json:"lcd_backends"`
-	Pools          map[string]PoolConfig `json:"pools,omitempty"`
-	Hosts          map[string]HostConfig `json:"hosts,omitempty"`
-	TrustedProxies []string              `json:"trusted_proxies"`
-	WSPerIP        int                   `json:"ws_per_ip"`
-	WSMax          int                   `json:"ws_max"`
-	Compute        ComputeConfig         `json:"compute"`
-	ABCI           ABCIConfig            `json:"abci"`
-	UARateLimits   []UARateLimitRule     `json:"ua_rate_limits,omitempty"`
+	RPCListen            string                `json:"rpc_listen"`
+	LCDListen            string                `json:"lcd_listen"`
+	RPCBackends          []BackendEntry        `json:"rpc_backends"`
+	LCDBackends          []BackendEntry        `json:"lcd_backends"`
+	Pools                map[string]PoolConfig `json:"pools,omitempty"`
+	Hosts                map[string]HostConfig `json:"hosts,omitempty"`
+	TrustedProxies       []string              `json:"trusted_proxies"`
+	WSPerIP              int                   `json:"ws_per_ip"`
+	WSMax                int                   `json:"ws_max"`
+	WSMsgsPerSec         float64               `json:"ws_msgs_per_sec,omitempty"`
+	WSMsgsBurst          int                   `json:"ws_msgs_burst,omitempty"`
+	WSAppIdleTimeoutMS   int                   `json:"ws_app_idle_timeout_ms,omitempty"`
+	MaxInflightBodyBytes int64                 `json:"max_inflight_body_bytes,omitempty"`
+	Compute              ComputeConfig         `json:"compute"`
+	ABCI                 ABCIConfig            `json:"abci"`
+	UARateLimits         []UARateLimitRule     `json:"ua_rate_limits,omitempty"`
 
 	HealthIntervalMS    int  `json:"health_interval_ms"`
 	HealthTimeoutMS     int  `json:"health_timeout_ms"`
@@ -173,11 +191,14 @@ type parsedABCI struct {
 }
 
 type parsedPool struct {
-	name        string
-	rpcBackends []*parsedBackend
-	lcdBackends []*parsedBackend
-	compute     parsedCompute
-	abci        parsedABCI
+	name           string
+	rpcBackends    []*parsedBackend
+	lcdBackends    []*parsedBackend
+	compute        parsedCompute
+	abci           parsedABCI
+	wsMax          int
+	effectiveWSMax int
+	wsPerIP        int
 }
 
 type parsedUARule struct {
@@ -197,15 +218,21 @@ type settings struct {
 	rpcBackends []*parsedBackend
 	lcdBackends []*parsedBackend
 
-	defaultPool   *parsedPool
-	pools         map[string]*parsedPool
-	hosts         map[string]*parsedPool
-	exemptWSPerIP map[string]bool
+	defaultPool    *parsedPool
+	pools          map[string]*parsedPool
+	hosts          map[string]*parsedPool
+	exemptWSPerIP  map[string]bool
+	hostWSPerIP    map[string]int
+	wsPoolReserves map[string]int
 
 	trustedNets []*net.IPNet
 
-	wsPerIP int
-	wsMax   int
+	wsPerIP              int
+	wsMax                int
+	wsMsgsPerSec         float64
+	wsMsgsBurst          int
+	wsAppIdleTimeout     time.Duration
+	maxInflightBodyBytes int64
 
 	perNodeMax     int
 	queueMax       int
@@ -243,6 +270,10 @@ func (s *settings) lookupPool(host string) *parsedPool {
 
 func (s *settings) wsExempt(host string) bool {
 	return s.exemptWSPerIP[hostKey(host)]
+}
+
+func (s *settings) wsHostPerIP(host string) int {
+	return s.hostWSPerIP[hostKey(host)]
 }
 
 func httpURL(field, raw string) (*url.URL, error) {
@@ -526,6 +557,7 @@ func ParseConfig(data []byte) (*settings, error) {
 		pools:         map[string]*parsedPool{},
 		hosts:         map[string]*parsedPool{},
 		exemptWSPerIP: map[string]bool{},
+		hostWSPerIP:   map[string]int{},
 	}
 
 	s.rpcListen = c.RPCListen
@@ -564,6 +596,49 @@ func ParseConfig(data []byte) (*settings, error) {
 	}
 	if s.wsPerIP < 1 || s.wsPerIP > 256 || s.wsMax < 1 || s.wsMax > 65536 || s.wsPerIP > s.wsMax {
 		return nil, fmt.Errorf("ws_per_ip %d / ws_max %d out of range", s.wsPerIP, s.wsMax)
+	}
+
+	if math.IsNaN(c.WSMsgsPerSec) || math.IsInf(c.WSMsgsPerSec, 0) || c.WSMsgsPerSec < 0 || c.WSMsgsPerSec > maxRateLimitRPS {
+		return nil, fmt.Errorf("ws_msgs_per_sec %v is outside 0..%.0f", c.WSMsgsPerSec, maxRateLimitRPS)
+	}
+	s.wsMsgsPerSec = c.WSMsgsPerSec
+	if s.wsMsgsPerSec == 0 {
+		s.wsMsgsPerSec = defaultWSMsgsPerSec
+	}
+	if c.WSMsgsBurst < 0 || c.WSMsgsBurst > maxRateLimitBurst {
+		return nil, fmt.Errorf("ws_msgs_burst %d is outside 0..%d", c.WSMsgsBurst, maxRateLimitBurst)
+	}
+	s.wsMsgsBurst = c.WSMsgsBurst
+	if s.wsMsgsBurst == 0 {
+		if c.WSMsgsPerSec == 0 {
+			s.wsMsgsBurst = defaultWSMsgsBurst
+		} else {
+			b := int(math.Ceil(s.wsMsgsPerSec)) * 2
+			if b < 1 {
+				b = 1
+			}
+			if b > maxRateLimitBurst {
+				b = maxRateLimitBurst
+			}
+			s.wsMsgsBurst = b
+		}
+	}
+
+	wsAppIdleMS := c.WSAppIdleTimeoutMS
+	if wsAppIdleMS == 0 {
+		wsAppIdleMS = defaultWSAppIdleTimeoutMS
+	}
+	if wsAppIdleMS < 1 || wsAppIdleMS > maxWSAppIdleTimeoutMS {
+		return nil, fmt.Errorf("ws_app_idle_timeout_ms %d is outside 1..%d", wsAppIdleMS, maxWSAppIdleTimeoutMS)
+	}
+	s.wsAppIdleTimeout = time.Duration(wsAppIdleMS) * time.Millisecond
+
+	s.maxInflightBodyBytes = c.MaxInflightBodyBytes
+	if s.maxInflightBodyBytes == 0 {
+		s.maxInflightBodyBytes = defaultMaxInflightBodyBytes
+	}
+	if s.maxInflightBodyBytes < 1 || s.maxInflightBodyBytes > maxMaxInflightBodyBytes {
+		return nil, fmt.Errorf("max_inflight_body_bytes %d is outside 1..%d", s.maxInflightBodyBytes, maxMaxInflightBodyBytes)
 	}
 
 	s.compute, err = parseComputeConfig("compute", c.Compute)
@@ -678,12 +753,78 @@ func ParseConfig(data []byte) (*settings, error) {
 				return nil, err
 			}
 		}
+		if pc.WSMax < 0 || pc.WSMax > s.wsMax {
+			return nil, fmt.Errorf("pools.%s.ws_max %d is outside 0..%d", name, pc.WSMax, s.wsMax)
+		}
+		if pc.WSPerIP < 0 || pc.WSPerIP > s.wsMax {
+			return nil, fmt.Errorf("pools.%s.ws_per_ip %d is outside 0..%d", name, pc.WSPerIP, s.wsMax)
+		}
+		if pc.WSMax > 0 && pc.WSPerIP > pc.WSMax {
+			return nil, fmt.Errorf("pools.%s.ws_per_ip %d exceeds pools.%s.ws_max %d", name, pc.WSPerIP, name, pc.WSMax)
+		}
 		s.pools[name] = &parsedPool{
 			name:        name,
 			rpcBackends: rpcB,
 			lcdBackends: lcdB,
 			compute:     comp,
 			abci:        abci,
+			wsMax:       pc.WSMax,
+			wsPerIP:     pc.WSPerIP,
+		}
+	}
+
+	// Compute per-pool WS quotas and guaranteed minimum floors so no subset of
+	// pools can consume all global WS slots.
+	var rpcPools []*parsedPool
+	if s.defaultPool != nil {
+		s.defaultPool.effectiveWSMax = s.wsMax
+		if len(s.defaultPool.rpcBackends) > 0 {
+			rpcPools = append(rpcPools, s.defaultPool)
+		}
+	}
+	for _, pp := range s.pools {
+		if pp.wsMax > 0 {
+			pp.effectiveWSMax = pp.wsMax
+		} else {
+			pp.effectiveWSMax = s.wsMax
+		}
+		if len(pp.rpcBackends) > 0 {
+			rpcPools = append(rpcPools, pp)
+		}
+	}
+	if len(rpcPools) > 1 {
+		baseReserve := s.wsMax / (2 * len(rpcPools))
+		if baseReserve < 1 && s.wsMax >= len(rpcPools) {
+			baseReserve = 1
+		}
+		if baseReserve > 0 {
+			s.wsPoolReserves = make(map[string]int, len(rpcPools))
+			for _, pp := range rpcPools {
+				r := baseReserve
+				if pp.wsMax > 0 && pp.wsMax < r {
+					r = pp.wsMax
+				}
+				if r > 0 {
+					s.wsPoolReserves[pp.name] = r
+				}
+			}
+			for _, pp := range rpcPools {
+				if pp.wsMax > 0 {
+					continue
+				}
+				reserve := 0
+				for _, other := range rpcPools {
+					if other == pp {
+						continue
+					}
+					reserve += s.wsPoolReserves[other.name]
+				}
+				eff := s.wsMax - reserve
+				if eff < 1 {
+					eff = 1
+				}
+				pp.effectiveWSMax = eff
+			}
 		}
 	}
 
@@ -694,6 +835,9 @@ func ParseConfig(data []byte) (*settings, error) {
 		}
 		if _, exists := s.hosts[h]; exists {
 			return nil, fmt.Errorf("duplicate host %q in hosts map", host)
+		}
+		if hc.WSPerIP < 0 || hc.WSPerIP > s.wsMax {
+			return nil, fmt.Errorf("host %q ws_per_ip %d is outside 0..%d", host, hc.WSPerIP, s.wsMax)
 		}
 		var p *parsedPool
 		if hc.Pool == "" || (hc.Pool == "default" && s.pools["default"] == nil) {
@@ -710,6 +854,9 @@ func ParseConfig(data []byte) (*settings, error) {
 		s.hosts[h] = p
 		if hc.ExemptWSPerIP {
 			s.exemptWSPerIP[h] = true
+		}
+		if hc.WSPerIP > 0 {
+			s.hostWSPerIP[h] = hc.WSPerIP
 		}
 	}
 

@@ -28,19 +28,20 @@ import (
 )
 
 const (
-	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsNoncePrefix       = "__ng_abci_"
-	maxExpiredWSNonces  = 16
-	maxWSMessage        = 1 << 20
-	defaultPingInterval = 45 * time.Second
-	opContinue        = 0x0
-	opText            = 0x1
-	opBinary          = 0x2
-	opClose           = 0x8
-	opPing            = 0x9
-	opPong            = 0xA
-	closeProtocol     = 1002
-	closeTooBig       = 1009
+	wsGUID               = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsNoncePrefix        = "__ng_abci_"
+	maxExpiredWSNonces   = 16
+	maxWSMessage         = 1 << 20
+	defaultPingInterval  = 45 * time.Second
+	opContinue           = 0x0
+	opText               = 0x1
+	opBinary             = 0x2
+	opClose              = 0x8
+	opPing               = 0x9
+	opPong               = 0xA
+	closeProtocol        = 1002
+	closePolicyViolation = 1008
+	closeTooBig          = 1009
 )
 
 type wsFrame struct {
@@ -176,32 +177,55 @@ func headerHasToken(h http.Header, name, token string) bool {
 	return false
 }
 
-// ---- per-IP and total websocket slots -------------------------------------
+// ---- per-IP, per-pool, and total websocket slots --------------------------
 
 type wsSlots struct {
-	mu    sync.Mutex
-	perIP map[string]int
-	total int
+	mu      sync.Mutex
+	perIP   map[string]int
+	perPool map[string]int
+	total   int
 }
 
-func (s *wsSlots) acquire(ip string, perIP, max int) bool {
+func (s *wsSlots) acquire(pool, ip string, perIP, poolMax, globalMax int, reserves map[string]int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.perIP == nil {
 		s.perIP = map[string]int{}
 	}
-	if s.total >= max || s.perIP[ip] >= perIP {
+	if s.perPool == nil {
+		s.perPool = map[string]int{}
+	}
+	if s.total >= globalMax || s.perPool[pool] >= poolMax || s.perIP[ip] >= perIP {
+		return false
+	}
+	neededForOthers := 0
+	for other, floor := range reserves {
+		if other == pool || floor <= 0 {
+			continue
+		}
+		if cur := s.perPool[other]; cur < floor {
+			neededForOthers += floor - cur
+		}
+	}
+	if s.total+1+neededForOthers > globalMax {
 		return false
 	}
 	s.perIP[ip]++
+	s.perPool[pool]++
 	s.total++
 	return true
 }
 
-func (s *wsSlots) release(ip string) {
+func (s *wsSlots) release(pool, ip string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.total--
+	if s.total < 0 {
+		s.total = 0
+	}
+	if s.perPool[pool]--; s.perPool[pool] <= 0 {
+		delete(s.perPool, pool)
+	}
 	if s.perIP[ip]--; s.perIP[ip] <= 0 {
 		delete(s.perIP, ip)
 	}
@@ -211,6 +235,12 @@ func (s *wsSlots) count() (int, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.total, len(s.perIP)
+}
+
+func (s *wsSlots) countPool(pool string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.perPool[pool]
 }
 
 // ---- the handler ----------------------------------------------------------
@@ -234,17 +264,35 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := g.clientIP(r)
-	perIP := cfg.wsPerIP
-	if cfg.wsExempt(r.Host) {
-		perIP = cfg.wsMax
+	poolMax := p.effectiveWSMax
+	if poolMax <= 0 || poolMax > cfg.wsMax {
+		poolMax = cfg.wsMax
 	}
-	if !g.ws.acquire(ip, perIP, cfg.wsMax) {
+	perIP := cfg.wsPerIP
+	if hostPerIP := cfg.wsHostPerIP(r.Host); hostPerIP > 0 {
+		perIP = hostPerIP
+	} else if p.wsPerIP > 0 {
+		perIP = p.wsPerIP
+	} else if cfg.wsExempt(r.Host) {
+		ceiling := cfg.wsMax / 2
+		if ceiling < cfg.wsPerIP {
+			ceiling = cfg.wsPerIP
+		}
+		if ceiling < 1 {
+			ceiling = 1
+		}
+		perIP = ceiling
+	}
+	if perIP > poolMax {
+		perIP = poolMax
+	}
+	if !g.ws.acquire(p.name, ip, perIP, poolMax, cfg.wsMax, cfg.wsPoolReserves) {
 		g.wsRefused.Add(1)
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "too many websocket connections", http.StatusTooManyRequests)
 		return
 	}
-	defer g.ws.release(ip)
+	defer g.ws.release(p.name, ip)
 
 	up, upBR, resp, backendKey, err := g.dialWebSocket(r, p, key)
 	if err != nil {
@@ -299,6 +347,11 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 			pingInterval = 10 * time.Millisecond
 		}
 	}
+	appIdle := cfg.wsAppIdleTimeout
+	if g.wsAppIdle > 0 {
+		appIdle = g.wsAppIdle
+	}
+	now := time.Now()
 	s := &wsSession{
 		g:            g,
 		ps:           ps,
@@ -308,10 +361,16 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		up:           up,
 		upR:          upBR,
 		idle:         g.wsIdle,
+		appIdle:      appIdle,
 		pingInterval: pingInterval,
+		frameRPS:     cfg.wsMsgsPerSec,
+		frameBurst:   cfg.wsMsgsBurst,
+		frameTokens:  float64(cfg.wsMsgsBurst),
+		frameRefill:  now,
 		stop:         make(chan struct{}),
 	}
-	s.lastActivity.Store(time.Now().UnixNano())
+	s.lastActivity.Store(now.UnixNano())
+	s.lastAppActivity.Store(now.UnixNano())
 	s.run()
 }
 
@@ -331,16 +390,42 @@ func (g *Guard) dialWebSocket(r *http.Request, p *parsedPool, key string) (net.C
 	backends := g.pickRPCBackends(p, 3)
 	var lastErr error = errors.New("no healthy backend")
 	for _, b := range backends {
+		if r.Context().Err() != nil {
+			return nil, nil, nil, "", r.Context().Err()
+		}
 		addr := backendHostPort(b)
-		dialer := &net.Dialer{Timeout: g.dialTimeout}
+		dialCtx, dialCancel := context.WithTimeout(r.Context(), g.dialTimeout)
 		var conn net.Conn
 		var err error
 		if b.Scheme == "https" {
-			conn, err = tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: b.Hostname()})
+			if g.dialFunc != nil {
+				rawConn, derr := g.dial(dialCtx, "tcp", addr)
+				if derr != nil {
+					err = derr
+				} else {
+					tlsConn := tls.Client(rawConn, &tls.Config{ServerName: b.Hostname()})
+					if herr := tlsConn.HandshakeContext(dialCtx); herr != nil {
+						rawConn.Close()
+						err = herr
+					} else {
+						conn = tlsConn
+					}
+				}
+			} else {
+				tlsDialer := &tls.Dialer{
+					NetDialer: &net.Dialer{Timeout: g.dialTimeout},
+					Config:    &tls.Config{ServerName: b.Hostname()},
+				}
+				conn, err = tlsDialer.DialContext(dialCtx, "tcp", addr)
+			}
 		} else {
-			conn, err = dialer.Dial("tcp", addr)
+			conn, err = g.dial(dialCtx, "tcp", addr)
 		}
+		dialCancel()
 		if err != nil {
+			if r.Context().Err() != nil {
+				return nil, nil, nil, "", r.Context().Err()
+			}
 			lastErr = err
 			if isDialError(err) {
 				g.markRPCDialFailed(b.String())
@@ -410,18 +495,26 @@ type wsSession struct {
 	up           net.Conn
 	upR          *bufio.Reader
 	idle         time.Duration
+	appIdle      time.Duration
 	pingInterval time.Duration
 
-	clientMu      clientWriteLock
-	upMu          sync.Mutex
-	abciMu        sync.Mutex
-	abciActive    *wsPendingABCI
-	expiredNonces map[string]json.RawMessage
-	expiredOrder  []string
-	stop          chan struct{}
-	closeOnce     sync.Once
-	fragmentWait  func()
-	lastActivity  atomic.Int64
+	frameRPS    float64
+	frameBurst  int
+	frameTokens float64
+	frameRefill time.Time
+
+	clientMu        clientWriteLock
+	upMu            sync.Mutex
+	abciMu          sync.Mutex
+	abciActive      *wsPendingABCI
+	expiredNonces   map[string]json.RawMessage
+	expiredOrder    []string
+	stop            chan struct{}
+	closeOnce       sync.Once
+	failOnce        sync.Once
+	fragmentWait    func()
+	lastActivity    atomic.Int64
+	lastAppActivity atomic.Int64
 }
 
 type clientWriteLock struct {
@@ -469,12 +562,70 @@ func (s *wsSession) refreshActivity() {
 	s.lastActivity.Store(time.Now().UnixNano())
 }
 
+func (s *wsSession) refreshAppActivity() {
+	now := time.Now().UnixNano()
+	s.lastActivity.Store(now)
+	s.lastAppActivity.Store(now)
+}
+
 func (s *wsSession) recentlyActive() bool {
 	if s.idle <= 0 {
 		return false
 	}
 	last := s.lastActivity.Load()
 	return last > 0 && time.Since(time.Unix(0, last)) < s.idle
+}
+
+func (s *wsSession) appIdleExpired() bool {
+	if s.appIdle <= 0 {
+		return false
+	}
+	last := s.lastAppActivity.Load()
+	return last > 0 && time.Since(time.Unix(0, last)) >= s.appIdle
+}
+
+func (s *wsSession) nextReadDeadline(now time.Time) time.Time {
+	var dl time.Time
+	if s.idle > 0 {
+		dl = now.Add(s.idle)
+	}
+	if s.appIdle > 0 {
+		lastApp := s.lastAppActivity.Load()
+		var appDL time.Time
+		if lastApp > 0 {
+			appDL = time.Unix(0, lastApp).Add(s.appIdle)
+		} else {
+			appDL = now.Add(s.appIdle)
+		}
+		if dl.IsZero() || appDL.Before(dl) {
+			dl = appDL
+		}
+	}
+	return dl
+}
+
+func (s *wsSession) allowClientFrame() bool {
+	if s.frameRPS <= 0 || s.frameBurst <= 0 {
+		return true
+	}
+	now := time.Now()
+	if s.frameRefill.IsZero() {
+		s.frameTokens = float64(s.frameBurst)
+		s.frameRefill = now
+	} else {
+		if elapsed := now.Sub(s.frameRefill).Seconds(); elapsed > 0 {
+			s.frameTokens += elapsed * s.frameRPS
+			if s.frameTokens > float64(s.frameBurst) {
+				s.frameTokens = float64(s.frameBurst)
+			}
+		}
+		s.frameRefill = now
+	}
+	if s.frameTokens < 1.0 {
+		return false
+	}
+	s.frameTokens -= 1.0
+	return true
 }
 
 func isTimeoutErr(err error) bool {
@@ -797,16 +948,30 @@ func (s *wsSession) nodeToClient() {
 		}
 	}()
 	for {
-		if s.idle > 0 {
-			_ = s.up.SetReadDeadline(time.Now().Add(s.idle))
+		if dl := s.nextReadDeadline(time.Now()); !dl.IsZero() {
+			_ = s.up.SetReadDeadline(dl)
 		}
 		f, err := readFrameHeader(s.upR)
 		if err == nil {
-			s.refreshActivity()
+			if isControl(f.opcode) {
+				s.refreshActivity()
+			} else {
+				s.refreshAppActivity()
+			}
 		}
 		if err != nil {
-			if isTimeoutErr(err) && s.recentlyActive() {
-				continue
+			if isTimeoutErr(err) {
+				if s.appIdleExpired() {
+					if held {
+						s.clientMu.Unlock()
+						held = false
+					}
+					s.failClient(closePolicyViolation, "idle timeout")
+					return
+				}
+				if s.recentlyActive() {
+					continue
+				}
 			}
 			return
 		}
@@ -1008,8 +1173,10 @@ func (s *wsSession) writeNode(frame []byte) error {
 }
 
 func (s *wsSession) failClient(code int, reason string) {
-	_ = s.writeClient(encodeFrame(opClose, closePayload(code, reason), false))
-	_ = s.writeNode(encodeFrame(opClose, closePayload(code, reason), true))
+	s.failOnce.Do(func() {
+		_ = s.writeClient(encodeFrame(opClose, closePayload(code, reason), false))
+		_ = s.writeNode(encodeFrame(opClose, closePayload(code, reason), true))
+	})
 }
 
 func (s *wsSession) clientToNode() {
@@ -1020,13 +1187,19 @@ func (s *wsSession) clientToNode() {
 		closed bool
 	)
 	for {
-		if s.idle > 0 {
-			_ = s.client.SetReadDeadline(time.Now().Add(s.idle))
+		if dl := s.nextReadDeadline(time.Now()); !dl.IsZero() {
+			_ = s.client.SetReadDeadline(dl)
 		}
 		f, err := readFrameHeader(s.clientR)
 		if err != nil {
-			if isTimeoutErr(err) && s.recentlyActive() {
-				continue
+			if isTimeoutErr(err) {
+				if s.appIdleExpired() {
+					s.failClient(closePolicyViolation, "idle timeout")
+					return
+				}
+				if s.recentlyActive() {
+					continue
+				}
 			}
 			if errors.Is(err, errWSProtocol) {
 				s.failClient(closeProtocol, "protocol error")
@@ -1053,6 +1226,11 @@ func (s *wsSession) clientToNode() {
 			s.failClient(closeProtocol, "protocol error")
 			return
 		}
+		if f.opcode != opClose && !s.allowClientFrame() {
+			s.g.wsBlocked.Add(1)
+			s.failClient(closePolicyViolation, "rate limit exceeded")
+			return
+		}
 		if !ctl && uint64(len(msg))+f.length > maxWSMessage {
 			s.failClient(closeTooBig, "message too big")
 			return
@@ -1065,6 +1243,10 @@ func (s *wsSession) clientToNode() {
 			payload[i] ^= f.mask[i%4]
 		}
 		if ctl {
+			if f.opcode != opClose && s.appIdleExpired() {
+				s.failClient(closePolicyViolation, "idle timeout")
+				return
+			}
 			if f.opcode == opPong {
 				s.refreshActivity()
 			}
@@ -1079,7 +1261,7 @@ func (s *wsSession) clientToNode() {
 			}
 			continue
 		}
-		s.refreshActivity()
+		s.refreshAppActivity()
 		if f.opcode != opContinue {
 			msgOp, msg, inMsg = f.opcode, payload, true
 		} else {
@@ -1160,8 +1342,9 @@ func (s *wsSession) clientToNode() {
 				continue
 			}
 			var contractRel func()
-			capLimit := 0
-			if v.HasComputeABCI {
+			computeCap := 0
+			isCompute := v.HasComputeABCI
+			if isCompute {
 				pc := s.ps.computeGate.getConfig()
 				if len(v.ComputeContracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
 					rel, ok := s.ps.computeGate.contracts.acquireMany(v.ComputeContracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
@@ -1174,7 +1357,7 @@ func (s *wsSession) clientToNode() {
 					}
 					contractRel = rel
 				}
-				capLimit = pc.perNodeMax
+				computeCap = pc.perNodeMax
 			}
 			acqCtx, acqCancel := context.WithCancel(context.Background())
 			stopWatcher := make(chan struct{})
@@ -1185,7 +1368,13 @@ func (s *wsSession) clientToNode() {
 				case <-stopWatcher:
 				}
 			}()
-			b, status := s.ps.abciGate.acquireForBackend(acqCtx, s.backendKey, capLimit)
+			var b *gatedBackend
+			var status int
+			if isCompute {
+				b, status = s.ps.abciGate.acquireForBackendCompute(acqCtx, s.backendKey, computeCap)
+			} else {
+				b, status = s.ps.abciGate.acquireForBackend(acqCtx, s.backendKey, 0)
+			}
 			close(stopWatcher)
 			acqCancel()
 			if status != 0 {
@@ -1214,7 +1403,7 @@ func (s *wsSession) clientToNode() {
 				origID:      origID,
 				release: func() {
 					relOnce.Do(func() {
-						s.ps.abciGate.release(b)
+						s.ps.abciGate.releaseCompute(b, isCompute)
 						if contractRel != nil {
 							contractRel()
 						}
@@ -1237,4 +1426,3 @@ func (s *wsSession) clientToNode() {
 		msg = nil
 	}
 }
-

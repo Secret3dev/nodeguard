@@ -910,7 +910,7 @@ func TestClientIPMultiHeaderXFF(t *testing.T) {
 	r, _ := http.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "127.0.0.1:1234"
 	r.Header.Add("X-Forwarded-For", "198.51.100.1")
-	r.Header.Add("X-Forwarded-For", "10.0.0.1, 203.0.113.5")
+	r.Header.Add("X-Forwarded-For", "192.0.2.1, 203.0.113.5")
 	ip := g.clientIP(r)
 	if ip != "203.0.113.5" {
 		t.Fatalf("multi-header XFF: got %q, want 203.0.113.5", ip)
