@@ -518,21 +518,35 @@ func rawObjectHasABCIMethod(raw json.RawMessage) bool {
 	return false
 }
 
+// syntheticBucketIfAll returns the synthetic listing bucket key only when every
+// matched compute path maps to a synthetic bucket; otherwise it returns "" so
+// callers extract and charge real contract addresses from data payloads.
+func syntheticBucketIfAll(paths []string) string {
+	bucket := ""
+	for _, p := range paths {
+		b := computeSyntheticBucket(p)
+		if b == "" {
+			return ""
+		}
+		if bucket == "" {
+			bucket = b
+		}
+	}
+	return bucket
+}
+
 func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 	args, ok := paramsArgs("abci_query", req.Params)
 	if !ok {
 		return
 	}
-	isCompute := false
-	matchedPath := ""
+	var computePaths []string
 	for _, p := range args["path"] {
 		if isABCIComputePath(p) {
-			isCompute = true
-			matchedPath = p
-			break
+			computePaths = append(computePaths, p)
 		}
 	}
-	if !isCompute {
+	if len(computePaths) == 0 {
 		return
 	}
 	v.HasComputeABCI = true
@@ -544,8 +558,7 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 		}
 		return
 	}
-	bucket := computeSyntheticBucket(matchedPath)
-	added := false
+	bucket := syntheticBucketIfAll(computePaths)
 	for _, rawData := range dataVals {
 		b, ok := decodeABCIData(rawData, true)
 		if !ok {
@@ -565,13 +578,10 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 		}
 		if bucket == "" && c != "" {
 			v.ComputeContracts = append(v.ComputeContracts, c)
-			added = true
 		}
 	}
 	if bucket != "" {
 		v.ComputeContracts = append(v.ComputeContracts, bucket)
-	} else if !added {
-		// No contract address extracted and not a synthetic listing path.
 	}
 }
 
@@ -999,9 +1009,6 @@ func skipPBGroup(b []byte) ([]byte, bool) {
 			return nil, false
 		}
 		b = b[n:]
-		if int32(key>>3) <= 0 {
-			return nil, false
-		}
 		switch key & 7 {
 		case 0:
 			_, n, _, ok = pbCompatUvarint(b)
@@ -1141,6 +1148,7 @@ var nonPaginatedGRPCWebPaths = map[string]bool{
 	"/cosmos.tx.v1beta1.service/txencodeamino":               true,
 	"/ibc.core.channel.v1.query/unreceivedpackets":           true,
 	"/ibc.core.channel.v1.query/unreceivedacks":              true,
+	"/ibc.core.channel.v1.query/packetacknowledgements":      true,
 	"/secret.compute.v1beta1.query/querysecretcontract":      true,
 	"/secret.compute.v1beta1.query/batchquerysecretcontract": true,
 	"/cosmwasm.wasm.v1.query/smartcontractstate":             true,
@@ -1387,25 +1395,19 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	query, _ := url.ParseQuery(r.URL.RawQuery)
 	form := bodyForm(r.Method, r.Header.Get("Content-Type"), body)
 	pathRaws := append(valuesFold(query, "path"), valuesFold(form, "path")...)
-	uriCompute := false
-	matchedPath := ""
+	var computePaths []string
 	for _, raw := range pathRaws {
 		for _, cand := range uriArgCandidates(raw) {
 			if isABCIComputePath(cand) {
-				uriCompute = true
-				matchedPath = cand
-				break
+				computePaths = append(computePaths, cand)
 			}
 		}
-		if uriCompute {
-			break
-		}
 	}
-	if !uriCompute {
+	if len(computePaths) == 0 {
 		return isABCI, isCompute, invalid, contracts
 	}
 	isCompute = true
-	bucket := computeSyntheticBucket(matchedPath)
+	bucket := syntheticBucketIfAll(computePaths)
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	for _, raw := range dataRaws {
 		b, ok := decodeABCIData(raw, true)
@@ -1434,18 +1436,17 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 	switch clean {
 	case lcdABCIQueryPath:
 		query, _ := url.ParseQuery(rawQuery)
-		matchedPath := ""
+		var computePaths []string
 		for _, p := range valuesFold(query, "path") {
 			if isABCIComputePath(p) {
-				isCompute = true
-				matchedPath = p
-				break
+				computePaths = append(computePaths, p)
 			}
 		}
-		if !isCompute {
+		if len(computePaths) == 0 {
 			return true, false, false, ""
 		}
-		bucket := computeSyntheticBucket(matchedPath)
+		isCompute = true
+		bucket := syntheticBucketIfAll(computePaths)
 		for _, d := range valuesFold(query, "data") {
 			b, ok := decodeABCIData(d, false)
 			if !ok {

@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -303,6 +305,38 @@ func TestComputeListingSyntheticBuckets(t *testing.T) {
 		if c := <-done; c != http.StatusOK {
 			t.Fatalf("held compute listing request #%d failed: %d", i, c)
 		}
+	}
+
+	// Mixed PATH=/Codes + path=/QuerySecretContract must still charge the real contract address.
+	realContract := "secret1examplecontractreal000000000000000001"
+	pbData := pbString(1, realContract)
+	hexData := hex.EncodeToString(pbData)
+	b64Data := base64.StdEncoding.EncodeToString(pbData)
+
+	rpcReq, _ := http.NewRequest(http.MethodGet,
+		fmt.Sprintf("http://127.0.0.1/abci_query?PATH=%s&path=%s&data=0x%s",
+			url.QueryEscape(`"/secret.compute.v1beta1.Query/Codes"`),
+			url.QueryEscape(`"/secret.compute.v1beta1.Query/QuerySecretContract"`),
+			hexData),
+		nil)
+	isABCI, isCompute, inv, contracts := inspectRPCABCI(rpcReq, nil, nil)
+	if !isABCI || !isCompute || inv || len(contracts) != 1 || contracts[0] != realContract {
+		t.Fatalf("inspectRPCABCI mixed PATH/path = (%v,%v,%v,%v), want contract %q", isABCI, isCompute, inv, contracts, realContract)
+	}
+
+	lcdQuery := fmt.Sprintf("PATH=%s&path=%s&data=%s",
+		url.QueryEscape("/secret.compute.v1beta1.Query/Codes"),
+		url.QueryEscape("/secret.compute.v1beta1.Query/QuerySecretContract"),
+		url.QueryEscape(b64Data))
+	isABCI, isCompute, inv, contract := inspectLCDABCI(lcdABCIQueryPath, lcdQuery, "", nil)
+	if !isABCI || !isCompute || inv || contract != realContract {
+		t.Fatalf("inspectLCDABCI mixed PATH/path = (%v,%v,%v,%q), want contract %q", isABCI, isCompute, inv, contract, realContract)
+	}
+
+	jsonBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"PATH":"/secret.compute.v1beta1.Query/Codes","path":"/secret.compute.v1beta1.Query/QuerySecretContract","data":"%s"}}`, hexData)
+	v := CheckJSONRPC([]byte(jsonBody))
+	if !v.HasComputeABCI || len(v.ComputeContracts) != 1 || v.ComputeContracts[0] != realContract {
+		t.Fatalf("CheckJSONRPC mixed PATH/path contracts = %v, want [%q]", v.ComputeContracts, realContract)
 	}
 }
 
