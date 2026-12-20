@@ -320,7 +320,6 @@ func TestLCDTxSearchPageBounds(t *testing.T) {
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=50&page=201",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=30&page=334",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=1&page=10001",
-		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&pagination.limit=50&page=201",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=0&page=101",
 	}
 	for _, uri := range allowed {
@@ -340,7 +339,12 @@ func TestLCDTxSearchPageBounds(t *testing.T) {
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=50&page=202",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=30&page=335",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=1&page=10002",
+		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&pagination.limit=1&page=10001",
+		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&pagination.limit=50&page=201",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&pagination.limit=50&page=202",
+		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&LIMIT=1&page=10001",
+		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit%20=1&page=10001",
+		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=1&limit=&page=10001",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=0&page=102",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&limit=10&limit=100&page=102",
 		"/cosmos/tx/v1beta1/txs?query=tx.height%3D5&PAGE=102",
@@ -378,8 +382,9 @@ func TestGRPCWebGetTxsEventPageBounds(t *testing.T) {
 		{"page 101 default limit", concat(q, pbVarint(4, 101)), allow},
 		{"page 201 limit 50", concat(q, pbVarint(5, 50), pbVarint(4, 201)), allow},
 		{"page 201 before limit 50", concat(q, pbVarint(4, 201), pbVarint(5, 50)), allow},
-		{"page 201 pagination limit 50", concat(q, pbVarint(4, 201), pbString(2, string(pbVarint(3, 50)))), allow},
 		{"page 10001 limit 1", concat(q, pbVarint(4, 10001), pbVarint(5, 1)), allow},
+		{"page 10001 pagination limit 1 without field 5", concat(q, pbVarint(4, 10001), pbString(2, string(pbVarint(3, 1)))), reasonPageLimit},
+		{"page 201 pagination limit 50 without field 5", concat(q, pbVarint(4, 201), pbString(2, string(pbVarint(3, 50)))), reasonPageLimit},
 		{"page 0 rejected", concat(q, pbVarint(4, 0)), reasonPageLimit},
 		{"page 102 default limit", concat(q, pbVarint(4, 102)), reasonPageLimit},
 		{"page 202 limit 50", concat(q, pbVarint(4, 202), pbVarint(5, 50)), reasonPageLimit},
@@ -412,6 +417,7 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 		`/block_search?query="block.height=10"&page=1&per_page=100`,
 		`/block_search?query="block.height=10"&page=101`,
 		`/block_search?query="block.height=10"&page=201&per_page=50`,
+		`/block_search?query="block.height=10"&page=10001&per_page=1`,
 	}
 	for _, uri := range allowedURI {
 		if why := rpcGET(t, uri); why != allow {
@@ -428,6 +434,8 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 		`/tx_search?query="tx.height=5"&per_page=01`,
 		`/tx_search?query="tx.height=5"&per_page=`,
 		`/tx_search?query="tx.height=5"&PER_PAGE=101`,
+		`/tx_search?query="tx.height=5"&page=10001&PER_PAGE=1`,
+		`/tx_search?query="tx.height=5"&page=10001&per_page%20=1`,
 		`/tx_search?query="tx.height=5"&page=0`,
 		`/tx_search?query="tx.height=5"&page=-1`,
 		`/tx_search?query="tx.height=5"&page=abc`,
@@ -447,6 +455,8 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 		`/block_search?query="block.height=10"&page=0`,
 		`/block_search?query="block.height=10"&page=102`,
 		`/block_search?query="block.height=10"&page=202&per_page=50`,
+		`/block_search?query="block.height=10"&page=10001&PER_PAGE=1`,
+		`/block_search?query="block.height=10"&page=10001&per_page%20=1`,
 		`/block_search?query="block.height=10"&page=` + maxU64 + `&per_page=1`,
 	}
 	for _, uri := range blockedURI {
@@ -469,11 +479,13 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":"1","per_page":"100"}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":101,"per_page":100}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":"201","per_page":"50"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":10001,"per_page":1}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":null,"per_page":null}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":["tx.height=5",false,"201","50","desc"]}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":["tx.height=5",false,201,50,"desc"]}`,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":["tx.height=5",null,null,"100"]}`,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":{"query":"block.height=10","page":"101"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":{"query":"block.height=10","page":10001,"per_page":1}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":["block.height=10","201","50","desc"]}`,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":["block.height=10",201,50]}`,
 	}
@@ -496,6 +508,9 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":"102"}}`:                                      reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":"202","per_page":"50"}}`:                      reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":"1","PAGE":"102"}}`:                           reasonPageLimit,
+		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":10001,"PER_PAGE":1}}`:                         reasonPageLimit,
+		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":10001,"per_page ":1}}`:                        reasonPageLimit,
+		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":10001,"per_page":1,"per_page":null}}`:         reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":"102","page":"1"}}`:                           reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":"` + maxU64 + `","per_page":"1"}}`:            reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height=5","page":` + maxU64 + `,"per_page":1}}`:                reasonPageLimit,
@@ -511,6 +526,8 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":["tx.height=5",false,[],"10"]}`:                                             reasonParse,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":{"query":"block.height=10","per_page":"101"}}`:                           reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":{"query":"block.height=10","page":"102"}}`:                               reasonPageLimit,
+		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":{"query":"block.height=10","page":10001,"PER_PAGE":1}}`:                  reasonPageLimit,
+		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":{"query":"block.height=10","page":10001,"per_page ":1}}`:                 reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":["block.height=10","0","30"]}`:                                           reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":["block.height=10","1","101"]}`:                                          reasonPageLimit,
 		`{"jsonrpc":"2.0","id":1,"method":"block_search","params":["block.height=10","202","50"]}`:                                         reasonPageLimit,
@@ -534,6 +551,8 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 	for _, msg := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":["tx.height=5",false,"202","50"]}`,
 		`{"jsonrpc":"2.0","id":2,"method":"block_search","params":{"query":"block.height=10","per_page":"101"}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tx_search","params":{"query":"tx.height=5","page":10001,"PER_PAGE":1}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"block_search","params":{"query":"block.height=10","page":10001,"per_page ":1}}`,
 	} {
 		out := wsCli.call(msg)
 		errObj, ok := out["error"].(map[string]any)
@@ -544,9 +563,14 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 	if got := rpc.messages(); len(got) != 0 {
 		t.Fatalf("blocked WS search messages were forwarded upstream: %v", got)
 	}
-	okOut := wsCli.call(`{"jsonrpc":"2.0","id":3,"method":"tx_search","params":["tx.height=5",false,"2","50"]}`)
-	if _, hasErr := okOut["error"]; hasErr {
-		t.Fatalf("valid WS tx_search failed: %v", okOut)
+	for _, msg := range []string{
+		`{"jsonrpc":"2.0","id":5,"method":"tx_search","params":["tx.height=5",false,"2","50"]}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tx_search","params":{"query":"tx.height=5","page":10001,"per_page":1}}`,
+	} {
+		okOut := wsCli.call(msg)
+		if _, hasErr := okOut["error"]; hasErr {
+			t.Fatalf("valid WS search %s failed: %v", msg, okOut)
+		}
 	}
 }
 

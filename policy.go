@@ -261,9 +261,18 @@ func unquoteRPCNumeric(raw string) string {
 	return trimmed
 }
 
+func hasNonExactKey(v url.Values, exact string) bool {
+	for k := range v {
+		if k != exact && strings.EqualFold(strings.TrimSpace(k), exact) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkSearchPagination enforces 1 <= per_page <= txsPageLimitMax and
 // page >= 1 with (page - 1) * effectivePerPage <= pageOffsetMax.
-func checkSearchPagination(pages, perPages []string) Reason {
+func checkSearchPagination(pages, perPages []string, forceDefaultPerPage bool) Reason {
 	var maxPerPage uint64
 	for _, raw := range perPages {
 		n, ok := parseStrictPositiveUint(raw)
@@ -275,7 +284,7 @@ func checkSearchPagination(pages, perPages []string) Reason {
 		}
 	}
 	effectivePerPage := maxPerPage
-	if effectivePerPage == 0 {
+	if effectivePerPage == 0 || forceDefaultPerPage {
 		effectivePerPage = uint64(txsPageLimitMax)
 	}
 	for _, raw := range pages {
@@ -305,7 +314,10 @@ func checkMethodArgs(method string, args map[string][]string) Reason {
 				return reasonUnbounded
 			}
 		}
-		if why := checkSearchPagination(args["page"], args["per_page"]); why != allow {
+		if len(args["__bad_page_key__"]) > 0 {
+			return reasonPageLimit
+		}
+		if why := checkSearchPagination(args["page"], args["per_page"], len(args["__null_per_page__"]) > 0); why != allow {
 			return why
 		}
 	case "subscribe":
@@ -360,9 +372,12 @@ func CheckRPCURI(method string, u *url.URL, form url.Values) Reason {
 	}
 	if name == "tx_search" || name == "block_search" {
 		for _, an := range []string{"page", "per_page"} {
+			if hasNonExactKey(query, an) || hasNonExactKey(form, an) {
+				args["__bad_page_key__"] = []string{"1"}
+			}
 			var raws []string
-			raws = append(raws, valuesFold(query, an)...)
-			raws = append(raws, valuesFold(form, an)...)
+			raws = append(raws, query[an]...)
+			raws = append(raws, form[an]...)
 			for _, r := range raws {
 				args[an] = append(args[an], unquoteRPCNumeric(r))
 			}
@@ -465,12 +480,18 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 				continue
 			}
 			if isSearch && (lk == "page" || lk == "per_page") {
+				if key != lk {
+					args["__bad_page_key__"] = []string{"1"}
+					continue
+				}
 				s, present, ok := pageParamArg(raw)
 				if !ok {
 					return nil, false
 				}
 				if present {
 					args[lk] = append(args[lk], s)
+				} else if lk == "per_page" {
+					args["__null_per_page__"] = []string{"1"}
 				}
 			}
 		}
@@ -1020,20 +1041,20 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 		if !nonEmpty {
 			return reasonUnbounded
 		}
-		limitVals := valuesFold(query, "limit")
-		if overLimit(limitVals, txsPageLimitMax) {
+		if hasNonExactKey(query, "limit") || hasNonExactKey(query, "page") {
 			return reasonPageLimit
 		}
-		pagLimitVals := valuesFold(query, "pagination.limit")
-		if overLimit(pagLimitVals, txsPageLimitMax) {
+		exactLimits := query["limit"]
+		if overLimit(exactLimits, txsPageLimitMax) {
 			return reasonPageLimit
 		}
-		pageVals := valuesFold(query, "page")
+		pageVals := query["page"]
 		if len(pageVals) > 0 {
 			var maxLimit uint64
-			sawZeroLimit := false
-			for _, s := range append(append([]string(nil), limitVals...), pagLimitVals...) {
+			sawDefaultLimit := false
+			for _, s := range exactLimits {
 				if s == "" {
+					sawDefaultLimit = true
 					continue
 				}
 				n, err := strconv.ParseUint(s, 10, 64)
@@ -1041,13 +1062,13 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 					return reasonPageLimit
 				}
 				if n == 0 {
-					sawZeroLimit = true
+					sawDefaultLimit = true
 				} else if n > maxLimit {
 					maxLimit = n
 				}
 			}
 			effectiveLimit := maxLimit
-			if effectiveLimit == 0 || sawZeroLimit {
+			if effectiveLimit == 0 || sawDefaultLimit {
 				effectiveLimit = uint64(txsPageLimitMax)
 			}
 			for _, s := range pageVals {
@@ -1473,15 +1494,8 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 						switch {
 						case s.num == 2 && s.wire == 0 && s.value > pageOffsetMax:
 							return reasonPageLimit
-						case s.num == 3 && s.wire == 0:
-							if s.value > txsPageLimitMax {
-								return reasonPageLimit
-							}
-							if s.value == 0 {
-								sawZeroLimit = true
-							} else if s.value > maxLimit {
-								maxLimit = s.value
-							}
+						case s.num == 3 && s.wire == 0 && s.value > txsPageLimitMax:
+							return reasonPageLimit
 						case s.num == 4 && s.wire == 0 && s.value != 0:
 							return reasonPageLimit
 						}
