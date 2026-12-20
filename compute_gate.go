@@ -1079,13 +1079,9 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	return true, false
 }
 
-// ServeCompute handles a compute query, enforcing optional per-contract limits
+// ServeComputeWithRelease handles a compute query, enforcing optional per-contract limits
 // before acquiring a per-node backend slot, with dial-error failover across
 // healthy peers.
-func (cg *ComputeGate) ServeCompute(w http.ResponseWriter, r *http.Request, body []byte, contract string) {
-	cg.ServeComputeWithRelease(w, r, &boundedBody{data: body}, contract)
-}
-
 func (cg *ComputeGate) ServeComputeWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, contract string) {
 	if contract == "" {
 		cg.ServeComputeManyWithRelease(w, r, reqBody, nil)
@@ -1094,11 +1090,7 @@ func (cg *ComputeGate) ServeComputeWithRelease(w http.ResponseWriter, r *http.Re
 	cg.ServeComputeManyWithRelease(w, r, reqBody, []string{contract})
 }
 
-// ServeComputeMany handles a compute query with one or more contract/bucket keys.
-func (cg *ComputeGate) ServeComputeMany(w http.ResponseWriter, r *http.Request, body []byte, contracts []string) {
-	cg.ServeComputeManyWithRelease(w, r, &boundedBody{data: body}, contracts)
-}
-
+// ServeComputeManyWithRelease handles a compute query with one or more contract/bucket keys.
 func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, contracts []string) {
 	pc := cg.getConfig()
 	clientIP := ""

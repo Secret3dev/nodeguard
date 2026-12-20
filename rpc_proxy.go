@@ -1693,16 +1693,8 @@ func joinPath(base, suffix string) string {
 	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(suffix, "/")
 }
 
-func (g *Guard) proxyToBackend(w http.ResponseWriter, r *http.Request, body []byte, backends []*url.URL, kind string) {
-	g.proxyToBackendWithTimeoutAndRelease(w, r, &boundedBody{data: body}, backends, kind, g.config().backendTimeout)
-}
-
 func (g *Guard) proxyToBackendWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, backends []*url.URL, kind string) {
 	g.proxyToBackendWithTimeoutAndRelease(w, r, reqBody, backends, kind, g.config().backendTimeout)
-}
-
-func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request, body []byte, backends []*url.URL, kind string, timeout time.Duration) (served bool, canceled bool) {
-	return g.proxyToBackendWithTimeoutAndRelease(w, r, &boundedBody{data: body}, backends, kind, timeout)
 }
 
 func (g *Guard) proxyToBackendWithTimeoutAndRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, backends []*url.URL, kind string, timeout time.Duration) (served bool, canceled bool) {
