@@ -1178,8 +1178,6 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, reqBody *
 		bodyBytes = nil
 
 		resp, err := client.Do(outReq)
-		outReq.Body = nil
-		outReq.GetBody = nil
 		outReq = nil
 		if err != nil {
 			cancel()
@@ -1780,8 +1778,6 @@ func (g *Guard) proxyToBackendWithTimeoutAndRelease(w http.ResponseWriter, r *ht
 		_, _ = io.Copy(w, resp.Body)
 		flushResponse(w)
 		resp.Body.Close()
-		outReq.Body = nil
-		outReq.GetBody = nil
 		outReq = nil
 		resp.Request = nil
 		reqBody.releaseAll()

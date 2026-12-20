@@ -909,8 +909,6 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	bodyBytes = nil
 
 	resp, err := cg.client.Do(outReq)
-	outReq.Body = nil
-	outReq.GetBody = nil
 	outReq = nil
 	if err != nil {
 		cancel()
