@@ -1104,7 +1104,12 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintf(rawConn, "POST / HTTP/1.1\r\nHost: rpc.example.com\r\nContent-Type: application/json\r\nContent-Length: 32768\r\n\r\n{\"jsonrpc\":\"2.0\"")
+	fmt.Fprintf(rawConn, "POST / HTTP/1.1\r\nHost: rpc.example.com\r\nContent-Type: application/json\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\"")
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+		_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.Copy(io.Discard, rawConn)
+	}
 	rawConn.Close()
 
 	deadline = time.Now().Add(2 * time.Second)

@@ -576,7 +576,15 @@ func checkSearchPagination(pages, perPages []string, forceDefaultPerPage bool) R
 	return allow
 }
 
-func checkMethodArgs(method string, args map[string][]string) Reason {
+type abciDataMode uint8
+
+const (
+	abciDataRPCURI abciDataMode = iota
+	abciDataJSONRPC
+	abciDataLCDREST
+)
+
+func checkMethodArgs(method string, args map[string][]string, dataMode abciDataMode) Reason {
 	switch method {
 	case "abci_query":
 		for _, p := range args["path"] {
@@ -584,7 +592,7 @@ func checkMethodArgs(method string, args map[string][]string) Reason {
 				return reasonSubspace
 			}
 		}
-		if why := checkABCIQueryPagination(args["path"], args["data"], true); why != allow {
+		if why := checkABCIQueryPagination(args["path"], args["data"], dataMode); why != allow {
 			return why
 		}
 	case "tx_search", "block_search":
@@ -686,7 +694,7 @@ func CheckRPCURI(method string, u *url.URL, form url.Values) Reason {
 			}
 		}
 	}
-	return checkMethodArgs(name, args)
+	return checkMethodArgs(name, args, abciDataRPCURI)
 }
 
 // ---- JSON-RPC (POST / and /websocket) -------------------------------------
@@ -883,7 +891,7 @@ func checkRPCRequest(req rpcRequest) Reason {
 	if !ok {
 		return reasonParse
 	}
-	return checkMethodArgs(method, args)
+	return checkMethodArgs(method, args, abciDataJSONRPC)
 }
 
 type subOpKind uint8
@@ -1302,6 +1310,7 @@ var unboundedPaginatedRESTPaths = []*regexp.Regexp{
 	regexp.MustCompile(`^/cosmos/bank/v1beta1/supply$`),
 	regexp.MustCompile(`^/cosmos/bank/v1beta1/denoms_metadata$`),
 	regexp.MustCompile(`^/cosmos/bank/v1beta1/denom_owners/[^/]+$`),
+	regexp.MustCompile(`^/cosmos/bank/v1beta1/denom_owners_by_query$`),
 	regexp.MustCompile(`^/cosmos/staking/v1beta1/validators/[^/]+/delegations$`),
 	regexp.MustCompile(`^/cosmos/staking/v1beta1/validators/[^/]+/unbonding_delegations$`),
 	regexp.MustCompile(`^/cosmos/staking/v1beta1/redelegations$`),
@@ -1314,6 +1323,7 @@ var unboundedPaginatedRESTPaths = []*regexp.Regexp{
 	regexp.MustCompile(`^/cosmos/tx/v1beta1/txs/block/[^/]+$`),
 	regexp.MustCompile(`^/ibc/core/channel/v1/channels/[^/]+/ports/[^/]+/(?:packet_commitments|packet_acknowledgements)$`),
 	regexp.MustCompile(`^/ibc/core/client/v1/consensus_states/[^/]+$`),
+	regexp.MustCompile(`^/ibc/core/client/v1/consensus_states/[^/]+/heights$`),
 	regexp.MustCompile(`^/cosmwasm/wasm/v1/code$`),
 	regexp.MustCompile(`^/cosmwasm/wasm/v1/code/[^/]+/contracts$`),
 	regexp.MustCompile(`^/cosmwasm/wasm/v1/contract/[^/]+/(?:history|state)$`),
@@ -1439,7 +1449,7 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 				return reasonSubspace
 			}
 		}
-		if why := checkABCIQueryPagination(paths, valuesFold(query, "data"), false); why != allow {
+		if why := checkABCIQueryPagination(paths, valuesFold(query, "data"), abciDataLCDREST); why != allow {
 			return why
 		}
 	}
@@ -1832,6 +1842,7 @@ var unboundedPaginatedGRPCPageField = map[string]uint64{
 	"/cosmos.bank.v1beta1.query/totalsupply":                      1,
 	"/cosmos.bank.v1beta1.query/denomsmetadata":                   1,
 	"/cosmos.bank.v1beta1.query/denomowners":                      2,
+	"/cosmos.bank.v1beta1.query/denomownersbyquery":               2,
 	"/cosmos.staking.v1beta1.query/validatordelegations":          2,
 	"/cosmos.staking.v1beta1.query/validatorunbondingdelegations": 2,
 	"/cosmos.gov.v1beta1.query/votes":                             2,
@@ -1849,6 +1860,7 @@ var unboundedPaginatedGRPCPageField = map[string]uint64{
 	"/ibc.core.channel.v1.query/packetcommitments":                3,
 	"/ibc.core.channel.v1.query/packetacknowledgements":           3,
 	"/ibc.core.client.v1.query/consensusstates":                   2,
+	"/ibc.core.client.v1.query/consensusstateheights":             2,
 	"/cosmwasm.wasm.v1.query/allcontractstate":                    2,
 	"/cosmwasm.wasm.v1.query/contracthistory":                     2,
 	"/cosmwasm.wasm.v1.query/contractsbycode":                     2,
@@ -1868,14 +1880,39 @@ func isGRPCQueryPath(rawPath string) (string, bool) {
 	return clean, true
 }
 
-func decodeABCIDataFlexible(raw string, preferHex bool) ([]byte, bool) {
-	if b, ok := decodeABCIData(raw, preferHex); ok {
-		return b, true
+func decodeABCIDataForMode(raw string, mode abciDataMode) ([][]byte, bool) {
+	switch mode {
+	case abciDataRPCURI:
+		b, ok := decodeRPCURIData(raw)
+		if !ok {
+			return nil, false
+		}
+		out := [][]byte{b}
+		s := strings.TrimSpace(raw)
+		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+			var unq string
+			if json.Unmarshal([]byte(s), &unq) == nil && !bytes.Equal([]byte(unq), b) {
+				out = append(out, []byte(unq))
+			}
+		}
+		return out, true
+	case abciDataJSONRPC:
+		if b, ok := decodeABCIData(raw, true); ok {
+			return [][]byte{b}, true
+		}
+		if b, ok := decodeABCIData(raw, false); ok {
+			return [][]byte{b}, true
+		}
+		return nil, false
+	default: // abciDataLCDREST
+		if b, ok := decodeABCIData(raw, false); ok {
+			return [][]byte{b}, true
+		}
+		return nil, false
 	}
-	return decodeABCIData(raw, !preferHex)
 }
 
-func checkABCIQueryPagination(paths, datas []string, preferHex bool) Reason {
+func checkABCIQueryPagination(paths, datas []string, mode abciDataMode) Reason {
 	var grpcPaths []string
 	seen := map[string]bool{}
 	addPath := func(p string) {
@@ -1895,7 +1932,7 @@ func checkABCIQueryPagination(paths, datas []string, preferHex bool) Reason {
 	}
 	var decoded [][]byte
 	for _, raw := range datas {
-		b, ok := decodeABCIDataFlexible(raw, preferHex)
+		bs, ok := decodeABCIDataForMode(raw, mode)
 		if !ok {
 			for _, gp := range grpcPaths {
 				if !nonPaginatedGRPCWebPaths[gp] {
@@ -1904,7 +1941,7 @@ func checkABCIQueryPagination(paths, datas []string, preferHex bool) Reason {
 			}
 			continue
 		}
-		decoded = append(decoded, b)
+		decoded = append(decoded, bs...)
 	}
 	if len(decoded) == 0 {
 		decoded = [][]byte{nil}
@@ -2331,7 +2368,7 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	}
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	for _, raw := range dataRaws {
-		b, ok := decodeABCIData(raw, true)
+		b, ok := decodeRPCURIData(raw)
 		if !ok {
 			return true, true, true, nil
 		}

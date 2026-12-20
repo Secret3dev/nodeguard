@@ -1180,6 +1180,37 @@ func (s *wsSession) pingLoop() {
 	}
 }
 
+// copyUpToClientOrDrain reads exactly n bytes from upstream r, writing them to
+// client w while writes succeed. If a client write fails, it finishes draining
+// the remaining bytes from r into io.Discard so the upstream WebSocket frame
+// stream stays aligned and reports clientWriteFailed=true with upErr=nil.
+func copyUpToClientOrDrain(w io.Writer, r io.Reader, n int64) (clientWriteFailed bool, upErr error) {
+	var buf [32 << 10]byte
+	rem := n
+	for rem > 0 {
+		chunk := int64(len(buf))
+		if rem < chunk {
+			chunk = rem
+		}
+		nr, rerr := r.Read(buf[:chunk])
+		if nr > 0 {
+			rem -= int64(nr)
+			if !clientWriteFailed {
+				if _, werr := w.Write(buf[:nr]); werr != nil {
+					clientWriteFailed = true
+				}
+			}
+		}
+		if rerr != nil {
+			if rem == 0 && rerr == io.EOF {
+				return clientWriteFailed, nil
+			}
+			return clientWriteFailed, rerr
+		}
+	}
+	return clientWriteFailed, nil
+}
+
 func (s *wsSession) nodeToClient() {
 	held := false
 	inFragment := false
@@ -1252,16 +1283,29 @@ func (s *wsSession) nodeToClient() {
 				held = true
 			}
 			_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			_, err = s.client.Write(f.header)
-			if err == nil {
-				_, err = io.CopyN(s.client, s.upR, int64(f.length))
+			var clientWriteFailed bool
+			var upErr error
+			if _, werr := s.client.Write(f.header); werr != nil {
+				clientWriteFailed = true
+				_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length))
+			} else {
+				clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length))
 			}
-			if err != nil {
-				return
-			}
-			if !inFragment {
+			if clientWriteFailed {
+				s.closeClient()
+				if held {
+					s.clientMu.Unlock()
+					held = false
+				}
+			} else if !inFragment {
 				s.clientMu.Unlock()
 				held = false
+			}
+			if upErr != nil {
+				return
+			}
+			if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+				return
 			}
 			continue
 		}
@@ -1289,7 +1333,8 @@ func (s *wsSession) nodeToClient() {
 						continue
 					}
 					if err = s.writeClient(encodeFrame(replyOp, out, false)); err != nil {
-						if s.clientClosed.Load() && s.hasPendingABCI() {
+						s.closeClient()
+						if s.hasPendingABCI() {
 							continue
 						}
 						return
@@ -1336,24 +1381,45 @@ func (s *wsSession) nodeToClient() {
 					held = true
 				}
 				_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-				if _, err = s.client.Write(hdr); err == nil {
-					_, err = s.client.Write(head)
+				var clientWriteFailed bool
+				var upErr error
+				if _, werr := s.client.Write(hdr); werr != nil {
+					clientWriteFailed = true
+				} else if _, werr = s.client.Write(head); werr != nil {
+					clientWriteFailed = true
 				}
-				if err == nil {
-					_, err = io.CopyN(s.client, s.upR, int64(f.length-headLen))
+				if clientWriteFailed {
+					_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length-headLen))
+				} else {
+					clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length-headLen))
 				}
-				if err != nil {
+				if clientWriteFailed {
+					s.closeClient()
+					if held {
+						s.clientMu.Unlock()
+						held = false
+					}
+				}
+				if upErr != nil {
 					return
 				}
 				if !f.fin {
 					inFragment = true
+					if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+						return
+					}
 					continue
 				}
-				s.clientMu.Unlock()
-				held = false
+				if held {
+					s.clientMu.Unlock()
+					held = false
+				}
 				if oversizedPending != nil {
 					s.releasePendingABCI(oversizedPending)
 					oversizedPending = nil
+				}
+				if clientWriteFailed && !s.hasPendingABCI() {
+					return
 				}
 				continue
 			}
@@ -1378,7 +1444,8 @@ func (s *wsSession) nodeToClient() {
 					continue
 				}
 				if err = s.writeClient(encodeFrame(replyOp, out, false)); err != nil {
-					if s.clientClosed.Load() && s.hasPendingABCI() {
+					s.closeClient()
+					if s.hasPendingABCI() {
 						continue
 					}
 					return
@@ -1417,29 +1484,52 @@ func (s *wsSession) nodeToClient() {
 				held = true
 			}
 			_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			if _, err = s.client.Write(encodeFrameHeader(false, replyOp, uint64(len(prefix)))); err == nil {
-				_, err = s.client.Write(prefix)
+			var clientWriteFailed bool
+			var upErr error
+			if _, werr := s.client.Write(encodeFrameHeader(false, replyOp, uint64(len(prefix)))); werr != nil {
+				clientWriteFailed = true
+			} else if _, werr = s.client.Write(prefix); werr != nil {
+				clientWriteFailed = true
 			}
 			replyBuf.Reset()
-			if err == nil {
-				_, err = s.client.Write(f.header)
+			if !clientWriteFailed {
+				if _, werr := s.client.Write(f.header); werr != nil {
+					clientWriteFailed = true
+				}
 			}
-			if err == nil {
-				_, err = io.CopyN(s.client, s.upR, int64(f.length))
+			if clientWriteFailed {
+				_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length))
+			} else {
+				clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length))
 			}
-			if err != nil {
+			if clientWriteFailed {
+				s.closeClient()
+				if held {
+					s.clientMu.Unlock()
+					held = false
+				}
+			}
+			if upErr != nil {
 				return
 			}
 			if !f.fin {
 				inFragment = true
+				if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+					return
+				}
 				continue
 			}
 			inFragment = false
-			s.clientMu.Unlock()
-			held = false
+			if held {
+				s.clientMu.Unlock()
+				held = false
+			}
 			if oversizedPending != nil {
 				s.releasePendingABCI(oversizedPending)
 				oversizedPending = nil
+			}
+			if clientWriteFailed && !s.hasPendingABCI() {
+				return
 			}
 			continue
 		}
@@ -1468,26 +1558,45 @@ func (s *wsSession) nodeToClient() {
 			held = true
 		}
 		_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		_, err = s.client.Write(f.header)
-		if err == nil {
-			_, err = io.CopyN(s.client, s.upR, int64(f.length))
+		var clientWriteFailed bool
+		var upErr error
+		if _, werr := s.client.Write(f.header); werr != nil {
+			clientWriteFailed = true
+			_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length))
+		} else {
+			clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length))
 		}
-		if err != nil {
+		if clientWriteFailed {
+			s.closeClient()
+			if held {
+				s.clientMu.Unlock()
+				held = false
+			}
+		}
+		if upErr != nil {
 			return
 		}
 		if !f.fin {
 			inFragment = true
-			if s.fragmentWait != nil {
+			if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+				return
+			}
+			if !clientWriteFailed && s.fragmentWait != nil {
 				s.fragmentWait()
 			}
 			continue
 		}
 		inFragment = false
-		s.clientMu.Unlock()
-		held = false
+		if held {
+			s.clientMu.Unlock()
+			held = false
+		}
 		if oversizedPending != nil {
 			s.releasePendingABCI(oversizedPending)
 			oversizedPending = nil
+		}
+		if clientWriteFailed && !s.hasPendingABCI() {
+			return
 		}
 	}
 }
@@ -1769,6 +1878,11 @@ func (s *wsSession) clientToNode() {
 				},
 			}
 			s.abciMu.Lock()
+			if s.clientClosed.Load() {
+				s.abciMu.Unlock()
+				pending.release()
+				return
+			}
 			pending.timer = time.AfterFunc(timeout, func() {
 				s.expirePendingABCI(pending)
 			})

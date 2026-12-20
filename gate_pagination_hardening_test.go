@@ -517,9 +517,9 @@ func TestABCIQueryPaginationCapsGETPOSTWSAndLCD(t *testing.T) {
 	// 1. RPC GET /abci_query with oversized limit, count_total=true, missing/zero limit -> 400 reasonPageLimit.
 	for _, uri := range []string{
 		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=0x` + badHex,
-		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=` + badB64,
 		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=0x` + countTotalHex,
 		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=0x` + zeroHex,
+		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data="0a0218018d9e69fbf9fd86"`,
 		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"`,
 	} {
 		if why, _ := CheckRPC(false, http.MethodGet, uri, "", nil); why != reasonPageLimit {
@@ -529,6 +529,33 @@ func TestABCIQueryPaginationCapsGETPOSTWSAndLCD(t *testing.T) {
 		if code != http.StatusBadRequest {
 			t.Errorf("live RPC GET %s: got %d, want 400", uri, code)
 		}
+	}
+	// Unquoted non-0x data on RPC GET /abci_query is rejected with 400 reasonParse.
+	for _, uri := range []string{
+		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=` + badB64,
+		`/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=` + okHex,
+	} {
+		if why, _ := CheckRPC(false, http.MethodGet, uri, "", nil); why != reasonParse {
+			t.Errorf("CheckRPC GET unquoted data %s: got %q, want %q", uri, why, reasonParse)
+		}
+		if code, _, _ := httpGet(t, "http://"+rpcAddr+uri); code != http.StatusBadRequest {
+			t.Errorf("live RPC GET unquoted data %s: got %d, want 400", uri, code)
+		}
+	}
+	// Compute inspectRPCABCI treats quoted data="..." as raw bytes (not hex), so hex-looking
+	// quoted strings do not decode as valid protobuf contract payloads.
+	contract := "secret1examplecontractquote0000000000000001"
+	quotedHexReq, _ := http.NewRequest(http.MethodGet,
+		fmt.Sprintf(`http://127.0.0.1/abci_query?path="/secret.compute.v1beta1.Query/QuerySecretContract"&data="%s"`,
+			hex.EncodeToString(pbString(1, contract))), nil)
+	if isABCI, isCompute, invalid, _ := inspectRPCABCI(quotedHexReq, nil, nil); !isABCI || !isCompute || !invalid {
+		t.Fatalf("inspectRPCABCI quoted hex data = (%v,%v,%v), want (true,true,true)", isABCI, isCompute, invalid)
+	}
+	unquotedHexReq, _ := http.NewRequest(http.MethodGet,
+		fmt.Sprintf(`http://127.0.0.1/abci_query?path="/secret.compute.v1beta1.Query/QuerySecretContract"&data=%s`,
+			hex.EncodeToString(pbString(1, contract))), nil)
+	if isABCI, isCompute, invalid, _ := inspectRPCABCI(unquotedHexReq, nil, nil); !isABCI || !isCompute || !invalid {
+		t.Fatalf("inspectRPCABCI unquoted non-0x data = (%v,%v,%v), want (true,true,true)", isABCI, isCompute, invalid)
 	}
 	// Malformed protobuf data on GET & JSON-RPC POST /abci_query also fails closed with 400.
 	if why, _ := CheckRPC(false, http.MethodGet, `/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=0x`+malformedHex, "", nil); why == allow || why.Status() != http.StatusBadRequest {
@@ -671,13 +698,13 @@ func TestStalledReadersBoundedByReplyMemoryBudget(t *testing.T) {
 	}))
 	defer rpcSrv.Close()
 
-	// Shared reply memory budget = 512 KiB (holds 2 x 256 KiB replies).
+	// Shared reply memory budget = 2 MiB -> per-IP cap = 256 KiB (1/8), holds 8 x 256 KiB replies across distinct IPs.
 	raw, _ := json.Marshal(Config{
 		RPCBackends:           []BackendEntry{{Name: "rpc0", URL: rpcSrv.URL, HealthURL: rpcSrv.URL + "/health"}},
-		MaxInflightReplyBytes: 512 * 1024,
+		MaxInflightReplyBytes: 2 * 1024 * 1024,
 		ABCI: ABCIConfig{
-			PerNodeMax:     4,
-			QueueMax:       intPtr(4),
+			PerNodeMax:     16,
+			QueueMax:       intPtr(16),
 			QueueTimeoutMS: 2000,
 		},
 	})
@@ -689,106 +716,170 @@ func TestStalledReadersBoundedByReplyMemoryBudget(t *testing.T) {
 	g.ProbeAll(context.Background())
 	handler := &RPCHandler{guard: g}
 
-	release1 := make(chan struct{})
-	release2 := make(chan struct{})
-	w1 := newStallingResponseWriter(release1)
-	w2 := newStallingResponseWriter(release2)
+	releases := make([]chan struct{}, 8)
+	writers := make([]*stallingResponseWriter, 8)
+	for i := range releases {
+		releases[i] = make(chan struct{})
+		writers[i] = newStallingResponseWriter(releases[i])
+	}
+	releaseAll := func() {
+		for _, ch := range releases {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	}
+	defer releaseAll()
 
 	var wg sync.WaitGroup
-	startStalled := func(sw *stallingResponseWriter) {
+	startStalled := func(sw *stallingResponseWriter, ip string) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			req := httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil)
+			req.RemoteAddr = "127.0.0.1:1234"
+			req.Header.Set("X-Forwarded-For", ip)
 			handler.ServeHTTP(sw, req)
 		}()
 		select {
 		case <-sw.started:
 		case <-time.After(2 * time.Second):
+			releaseAll()
 			t.Fatal("stalled writer did not begin writing reply")
 		}
 	}
 
-	// Reader 1 stalls holding 256 KiB.
-	startStalled(w1)
+	// Reader 1 from IP 192.0.2.1 stalls holding 256 KiB (its full 1/8 per-IP cap).
+	startStalled(writers[0], "192.0.2.1")
 	if snap := g.Snapshot(); snap.ReplyBudget.InFlightBytes != 256*1024 {
-		close(release1)
-		close(release2)
 		t.Fatalf("after 1 stalled reader: reply in_flight=%d, want %d", snap.ReplyBudget.InFlightBytes, 256*1024)
 	}
 	// ABCI gate slot was released while reply memory budget remains charged.
 	if snap := g.Snapshot(); snap.ABCI.Backends[0].InFlight != 0 {
-		close(release1)
-		close(release2)
 		t.Fatalf("ABCI slot remained pinned (%d) after full buffer", snap.ABCI.Backends[0].InFlight)
 	}
 
-	// Reader 2 stalls holding another 256 KiB -> total 512 KiB (budget full).
-	startStalled(w2)
-	if snap := g.Snapshot(); snap.ReplyBudget.InFlightBytes != 512*1024 {
-		close(release1)
-		close(release2)
-		t.Fatalf("after 2 stalled readers: reply in_flight=%d, want %d", snap.ReplyBudget.InFlightBytes, 512*1024)
+	// A 2nd request from the SAME IP 192.0.2.1 MUST be rejected with 503 Retry-After: 1
+	// while unrelated IPs still succeed!
+	recSameIP := httptest.NewRecorder()
+	reqSameIP := httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil)
+	reqSameIP.RemoteAddr = "127.0.0.1:1234"
+	reqSameIP.Header.Set("X-Forwarded-For", "192.0.2.1")
+	handler.ServeHTTP(recSameIP, reqSameIP)
+	if recSameIP.Code != http.StatusServiceUnavailable || recSameIP.Header().Get("Retry-After") != "1" {
+		t.Fatalf("2nd reader from same IP exceeding 1/8 reply share: got %d Retry-After=%q, want 503/1", recSameIP.Code, recSameIP.Header().Get("Retry-After"))
 	}
 
-	// Reader 3 MUST be rejected with 503 Retry-After: 1 because reply budget is exhausted.
-	rec3 := httptest.NewRecorder()
-	handler.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil))
-	if rec3.Code != http.StatusServiceUnavailable || rec3.Header().Get("Retry-After") != "1" {
-		close(release1)
-		close(release2)
-		t.Fatalf("3rd reader under full reply budget: got %d Retry-After=%q, want 503/1", rec3.Code, rec3.Header().Get("Retry-After"))
+	// Readers 2..8 from 7 other distinct IPs stall holding 7 x 256 KiB -> total 2 MiB (global budget full).
+	for i := 1; i < 8; i++ {
+		startStalled(writers[i], fmt.Sprintf("192.0.2.%d", i+1))
+	}
+	if snap := g.Snapshot(); snap.ReplyBudget.InFlightBytes != 2*1024*1024 {
+		t.Fatalf("after 8 stalled readers: reply in_flight=%d, want %d", snap.ReplyBudget.InFlightBytes, 2*1024*1024)
 	}
 
-	// Also test partial-read exhaustion (384 KiB budget: 1 reader holds 256 KiB, 2nd reader's 256 KiB reply hits 503 mid-read).
-	close(release2)
+	// Reader 9 from a fresh IP MUST be rejected with 503 Retry-After: 1 because global reply budget is exhausted.
+	rec9 := httptest.NewRecorder()
+	req9 := httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil)
+	req9.RemoteAddr = "127.0.0.1:1234"
+	req9.Header.Set("X-Forwarded-For", "192.0.2.99")
+	handler.ServeHTTP(rec9, req9)
+	if rec9.Code != http.StatusServiceUnavailable || rec9.Header().Get("Retry-After") != "1" {
+		t.Fatalf("9th reader under full global reply budget: got %d Retry-After=%q, want 503/1", rec9.Code, rec9.Header().Get("Retry-After"))
+	}
+
+	// Also test mid-read partial exhaustion: shrink global budget to 1920 KiB while 7 readers hold 1792 KiB
+	// (128 KiB free global, 240 KiB per-IP) -> a fresh IP's 256 KiB reply hits 503 mid-read and releases cleanly.
+	close(releases[7])
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && g.Snapshot().ReplyBudget.InFlightBytes != 256*1024 {
+	for time.Now().Before(deadline) && g.Snapshot().ReplyBudget.InFlightBytes != 7*256*1024 {
 		time.Sleep(5 * time.Millisecond)
 	}
 	rawSmall, _ := json.Marshal(Config{
 		RPCBackends:           []BackendEntry{{Name: "rpc0", URL: rpcSrv.URL, HealthURL: rpcSrv.URL + "/health"}},
-		MaxInflightReplyBytes: 384 * 1024,
+		MaxInflightReplyBytes: 1920 * 1024,
 		ABCI: ABCIConfig{
-			PerNodeMax:     4,
-			QueueMax:       intPtr(4),
+			PerNodeMax:     16,
+			QueueMax:       intPtr(16),
 			QueueTimeoutMS: 2000,
 		},
 	})
 	cfgSmall, err := ParseConfig(rawSmall)
 	if err != nil {
-		close(release1)
 		t.Fatal(err)
 	}
 	g.Apply(cfgSmall)
 
 	recMid := httptest.NewRecorder()
-	handler.ServeHTTP(recMid, httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil))
+	reqMid := httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil)
+	reqMid.RemoteAddr = "127.0.0.1:1234"
+	reqMid.Header.Set("X-Forwarded-For", "192.0.2.100")
+	handler.ServeHTTP(recMid, reqMid)
 	if recMid.Code != http.StatusServiceUnavailable || recMid.Header().Get("Retry-After") != "1" {
-		close(release1)
 		t.Fatalf("mid-read reply budget overflow: got %d Retry-After=%q, want 503/1", recMid.Code, recMid.Header().Get("Retry-After"))
 	}
-	// Partial bytes from recMid must have been cleanly released back to 256 KiB.
-	if used := g.Snapshot().ReplyBudget.InFlightBytes; used != 256*1024 {
-		close(release1)
-		t.Fatalf("mid-read 503 leaked reply budget: in_flight=%d, want %d", used, 256*1024)
+	// Partial bytes from recMid must have been cleanly released back to 7 * 256 KiB.
+	if used := g.Snapshot().ReplyBudget.InFlightBytes; used != 7*256*1024 {
+		t.Fatalf("mid-read 503 leaked reply budget: in_flight=%d, want %d", used, 7*256*1024)
 	}
 
-	// Release reader 1 -> reply budget returns to 0 and subsequent request succeeds with 200.
-	close(release1)
+	// Restore 2 MiB budget and release all stalled readers -> reply budget returns to 0 and request succeeds.
+	g.Apply(cfg)
+	releaseAll()
 	wg.Wait()
 	snap := g.Snapshot()
 	if snap.ReplyBudget.InFlightBytes != 0 {
 		t.Fatalf("reply budget leaked %d bytes after readers finished", snap.ReplyBudget.InFlightBytes)
 	}
-	if snap.ReplyBudget.Rejected503 < 2 {
-		t.Fatalf("expected >= 2 reply budget 503 rejections, got %d", snap.ReplyBudget.Rejected503)
+	if snap.ReplyBudget.Rejected503 < 3 {
+		t.Fatalf("expected >= 3 reply budget 503 rejections, got %d", snap.ReplyBudget.Rejected503)
 	}
 
 	recOK := httptest.NewRecorder()
-	handler.ServeHTTP(recOK, httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil))
+	reqOK := httptest.NewRequest(http.MethodGet, `/abci_query?path="/store/acc/key"`, nil)
+	reqOK.RemoteAddr = "127.0.0.1:1234"
+	reqOK.Header.Set("X-Forwarded-For", "192.0.2.1")
+	handler.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK || recOK.Body.Len() != len(payload) {
 		t.Fatalf("post-release reader: code=%d len=%d, want 200/%d", recOK.Code, recOK.Body.Len(), len(payload))
+	}
+}
+
+func TestReplyBudgetPerIPShare(t *testing.T) {
+	if got := perIPReplyLimit(256 << 20); got != 32<<20 {
+		t.Fatalf("perIPReplyLimit(256 MiB) = %d, want 32 MiB", got)
+	}
+	if got := perIPReplyLimit(256 * 1024); got != 32*1024 {
+		t.Fatalf("perIPReplyLimit(256 KiB) = %d, want 32 KiB", got)
+	}
+	if got := perIPReplyLimit(1 << 30); got != maxPerIPInflightReplyBytes {
+		t.Fatalf("perIPReplyLimit(1 GiB) = %d, want %d", got, maxPerIPInflightReplyBytes)
+	}
+
+	var rb replyByteBudget
+	const globalLim int64 = 256 * 1024
+	ipLim := perIPReplyLimit(globalLim) // 32 KiB
+	if !rb.tryAcquire("198.51.100.1", ipLim, globalLim, ipLim) {
+		t.Fatal("first IP acquire up to per-IP cap failed")
+	}
+	if !rb.exhausted("198.51.100.1", globalLim, ipLim) {
+		t.Fatal("same IP at per-IP cap should report exhausted")
+	}
+	if rb.tryAcquire("198.51.100.1", 1, globalLim, ipLim) {
+		t.Fatal("same IP exceeded 1/8 per-IP reply cap")
+	}
+	if rb.exhausted("198.51.100.2", globalLim, ipLim) {
+		t.Fatal("unrelated IP should not report exhausted")
+	}
+	if !rb.tryAcquire("198.51.100.2", ipLim, globalLim, ipLim) {
+		t.Fatal("unrelated IP acquire failed while first IP at per-IP cap")
+	}
+	rb.release("198.51.100.1", ipLim)
+	rb.release("198.51.100.2", ipLim)
+	if used, _ := rb.stats(); used != 0 {
+		t.Fatalf("replyByteBudget leaked %d bytes after release", used)
 	}
 }
 
@@ -1085,5 +1176,313 @@ func TestReplyBudgetConfigValidation(t *testing.T) {
 	}
 	if cfg.maxInflightReplyBytes != defaultMaxInflightReplyBytes {
 		t.Fatalf("default maxInflightReplyBytes = %d, want %d", cfg.maxInflightReplyBytes, defaultMaxInflightReplyBytes)
+	}
+}
+
+// ---- R2 regression tests: additional list routes & WS write-error race ----
+
+func TestDenomOwnersByQueryAndConsensusStateHeightsBoundsAndGating(t *testing.T) {
+	const grpcCT = "application/grpc-web+proto"
+
+	// REST policy: missing/zero limit and count_total=true rejected; positive limit allowed.
+	for _, uri := range []string{
+		"/cosmos/bank/v1beta1/denom_owners_by_query?denom=uscrt",
+		"/cosmos/bank/v1beta1/denom_owners_by_query?denom=uscrt&pagination.limit=0",
+		"/cosmos/bank/v1beta1/denom_owners_by_query?denom=uscrt&pagination.limit=10&pagination.count_total=true",
+		"/ibc/core/client/v1/consensus_states/07-tendermint-0/heights",
+		"/ibc/core/client/v1/consensus_states/07-tendermint-0/heights?pagination.limit=0",
+		"/ibc/core/client/v1/consensus_states/07-tendermint-0/heights?pagination.limit=10&pagination.count_total=true",
+	} {
+		if why := CheckLCD(false, http.MethodGet, uri, "", nil); why != reasonPageLimit {
+			t.Errorf("REST %s: got %q, want %q", uri, why, reasonPageLimit)
+		}
+	}
+	for _, uri := range []string{
+		"/cosmos/bank/v1beta1/denom_owners_by_query?denom=uscrt&pagination.limit=50",
+		"/ibc/core/client/v1/consensus_states/07-tendermint-0/heights?pagination.limit=50",
+	} {
+		if why := CheckLCD(false, http.MethodGet, uri, "", nil); why != allow {
+			t.Errorf("REST %s: got %q, want allow", uri, why)
+		}
+	}
+
+	// gRPC-Web & abci_query policy for DenomOwnersByQuery and ConsensusStateHeights (PageRequest at field 2).
+	okPage2 := append(pbString(1, "uscrt"), pbString(2, string(pbVarint(3, 50)))...)
+	zeroPage2 := append(pbString(1, "uscrt"), pbString(2, string(pbVarint(3, 0)))...)
+	overPage2 := append(pbString(1, "uscrt"), pbString(2, string(pbVarint(3, 501)))...)
+	countPage2 := append(pbString(1, "uscrt"), pbString(2, string(append(pbVarint(3, 10), pbVarint(4, 1)...)))...)
+
+	for _, grpcPath := range []string{
+		"/cosmos.bank.v1beta1.Query/DenomOwnersByQuery",
+		"/ibc.core.client.v1.Query/ConsensusStateHeights",
+	} {
+		for _, tc := range []struct {
+			name string
+			msg  []byte
+			want Reason
+		}{
+			{"empty msg", nil, reasonPageLimit},
+			{"missing PageRequest", pbString(1, "uscrt"), reasonPageLimit},
+			{"zero limit", zeroPage2, reasonPageLimit},
+			{"limit > 500", overPage2, reasonPageLimit},
+			{"count_total true", countPage2, reasonPageLimit},
+			{"valid limit 50", okPage2, allow},
+		} {
+			if got := CheckLCD(true, http.MethodPost, grpcPath, grpcCT, grpcWebFrame(tc.msg)); got != tc.want {
+				t.Errorf("gRPC-Web %s %s: got %q, want %q", grpcPath, tc.name, got, tc.want)
+			}
+			uri := fmt.Sprintf(`/abci_query?path=%q`, grpcPath)
+			if len(tc.msg) > 0 {
+				uri += "&data=0x" + hex.EncodeToString(tc.msg)
+			}
+			if got, _ := CheckRPC(false, http.MethodGet, uri, "", nil); got != tc.want {
+				t.Errorf("RPC GET abci_query %s %s: got %q, want %q", grpcPath, tc.name, got, tc.want)
+			}
+			jBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":%q,"data":"%s"}}`,
+				grpcPath, hex.EncodeToString(tc.msg))
+			if got := CheckJSONRPC([]byte(jBody)).Reason; got != tc.want {
+				t.Errorf("JSON-RPC abci_query %s %s: got %q, want %q", grpcPath, tc.name, got, tc.want)
+			}
+		}
+	}
+
+	// End-to-end: both routes pass through lcdABCIGate (per_node_max=1, queue_max=0).
+	lcd := newFakeLCD(t, "lcd0", 0)
+	hold := lcd.holdAll()
+	raw, _ := json.Marshal(Config{
+		LCDBackends: []BackendEntry{{Name: "lcd0", URL: lcd.srv.URL, HealthURL: lcd.srv.URL + "/health"}},
+		ABCI: ABCIConfig{
+			PerNodeMax:     1,
+			QueueMax:       intPtr(0),
+			QueueTimeoutMS: 500,
+		},
+	})
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		close(hold)
+		t.Fatal(err)
+	}
+	_, _, lcdAddr := startGuard(t, cfg)
+
+	done := make(chan int, 1)
+	go func() {
+		c, _, _ := httpGet(t, "http://"+lcdAddr+"/cosmos/bank/v1beta1/denom_owners_by_query?denom=uscrt&pagination.limit=50")
+		done <- c
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && lcd.cur.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if lcd.cur.Load() != 1 {
+		close(hold)
+		t.Fatal("held denom_owners_by_query did not reach LCD backend")
+	}
+
+	// Concurrent consensus_states/{id}/heights REST + gRPC-Web DenomOwnersByQuery + ConsensusStateHeights -> 429.
+	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/ibc/core/client/v1/consensus_states/07-tendermint-0/heights?pagination.limit=50"); c != http.StatusTooManyRequests {
+		close(hold)
+		t.Fatalf("concurrent REST consensus_states/heights while gate full: got %d, want 429", c)
+	}
+	for _, gp := range []string{
+		"/cosmos.bank.v1beta1.Query/DenomOwnersByQuery",
+		"/ibc.core.client.v1.Query/ConsensusStateHeights",
+	} {
+		resp, err := http.Post("http://"+lcdAddr+gp, grpcCT, bytes.NewReader(grpcWebFrame(okPage2)))
+		if err != nil {
+			close(hold)
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests {
+			close(hold)
+			t.Fatalf("concurrent gRPC-Web %s while gate full: got %d, want 429", gp, resp.StatusCode)
+		}
+	}
+
+	close(hold)
+	if c := <-done; c != http.StatusOK {
+		t.Fatalf("held denom_owners_by_query: got %d, want 200", c)
+	}
+}
+
+func TestWebSocketClientWriteErrorRaceHoldsGateSlot(t *testing.T) {
+	// Reproduce the race where upstream streams continuous subscription events
+	// (and pings) while an abci_query is pending and the client abruptly resets
+	// its TCP connection so nodeToClient hits a client write error before
+	// clientToNode observes EOF.
+	var (
+		holdMu   sync.Mutex
+		workHold = make(chan struct{})
+	)
+	getHold := func() chan struct{} {
+		holdMu.Lock()
+		defer holdMu.Unlock()
+		return workHold
+	}
+	resetHold := func() chan struct{} {
+		holdMu.Lock()
+		prev := workHold
+		workHold = make(chan struct{})
+		holdMu.Unlock()
+		return prev
+	}
+
+	abciEntered := make(chan struct{}, 64)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+			wsAccept(r.Header.Get("Sec-WebSocket-Key")))
+		brw.Flush()
+
+		var writeMu sync.Mutex
+		stopEvents := make(chan struct{})
+		defer close(stopEvents)
+
+		// Stream subscription event frames and pings rapidly to trigger client
+		// write errors inside nodeToClient immediately upon client reset.
+		go func() {
+			eventPayload := []byte(`{"jsonrpc":"2.0","id":10,"result":{"query":"tm.event='NewBlock'","data":{"pad":"` + strings.Repeat("E", 4096) + `"}}}`)
+			eventFrame := encodeFrame(opText, eventPayload, false)
+			pingFrame := encodeFrame(opPing, []byte("hb"), false)
+			tk := time.NewTicker(1 * time.Millisecond)
+			defer tk.Stop()
+			tick := 0
+			for {
+				select {
+				case <-stopEvents:
+					return
+				case <-tk.C:
+					tick++
+					writeMu.Lock()
+					_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+					if tick%5 == 0 {
+						_, err := conn.Write(pingFrame)
+						writeMu.Unlock()
+						if err != nil {
+							return
+						}
+						continue
+					}
+					_, err := conn.Write(eventFrame)
+					writeMu.Unlock()
+					if err != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		for {
+			f, err := readFrameHeader(brw)
+			if err != nil {
+				return
+			}
+			p := make([]byte, f.length)
+			if _, err := io.ReadFull(brw, p); err != nil {
+				return
+			}
+			for i := range p {
+				p[i] ^= f.mask[i%4]
+			}
+			if f.opcode == opClose {
+				return
+			}
+			if f.opcode == opPing {
+				writeMu.Lock()
+				_, _ = conn.Write(encodeFrame(opPong, p, false))
+				writeMu.Unlock()
+				continue
+			}
+			if f.opcode == opPong {
+				continue
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.Unmarshal(p, &req)
+			if req.Method == "abci_query" {
+				ch := getHold()
+				select {
+				case abciEntered <- struct{}{}:
+				default:
+				}
+				go func(id json.RawMessage, h chan struct{}) {
+					<-h
+					out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"ok": true}})
+					writeMu.Lock()
+					_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+					_, _ = conn.Write(encodeFrame(opText, out, false))
+					writeMu.Unlock()
+				}(append(json.RawMessage(nil), req.ID...), ch)
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	raw, _ := json.Marshal(Config{
+		RPCBackends: []BackendEntry{{Name: "rpc0", URL: wsSrv.URL, HealthURL: wsSrv.URL + "/health"}},
+		WSPerIP:     64,
+		WSMax:       128,
+		ABCI: ABCIConfig{
+			PerNodeMax:       1,
+			QueueMax:         intPtr(0),
+			QueueTimeoutMS:   1000,
+			BackendTimeoutMS: 5000,
+		},
+	})
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, rpcAddr, _ := startGuard(t, cfg)
+
+	const rounds = 60
+	for i := 0; i < rounds; i++ {
+		c, resp := dialGuard(t, rpcAddr, "rpc.example.com", fmt.Sprintf("198.51.100.%d", 10+i%50))
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("round %d ws upgrade: %d", i, resp.StatusCode)
+		}
+		_, err := c.conn.Write(encodeFrame(opText, []byte(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":"/store/acc/key","data":"01"}}`), true))
+		if err != nil {
+			t.Fatalf("round %d write abci_query: %v", i, err)
+		}
+		select {
+		case <-abciEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round %d: abci_query did not reach backend", i)
+		}
+
+		// Abrupt TCP reset while subscription events are actively being written to client.
+		if tc, ok := c.conn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		c.conn.Close()
+
+		// Let nodeToClient hit multiple client write errors while workHold is still open.
+		time.Sleep(10 * time.Millisecond)
+		if inf := g.Snapshot().ABCI.Backends[0].InFlight; inf != 1 {
+			close(resetHold())
+			t.Fatalf("round %d: client write error released ABCI gate slot early (in_flight=%d, want 1)", i, inf)
+		}
+
+		// Release backend work and verify the slot drains cleanly to 0 before next round.
+		close(resetHold())
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && g.Snapshot().ABCI.Backends[0].InFlight != 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if inf := g.Snapshot().ABCI.Backends[0].InFlight; inf != 0 {
+			t.Fatalf("round %d: ABCI gate slot did not release after backend replied (in_flight=%d)", i, inf)
+		}
 	}
 }

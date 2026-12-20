@@ -28,15 +28,30 @@ import (
 )
 
 const (
-	maxABCIResponseBytes      = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
-	bodyReadChunkBytes        = 32 << 10
-	maxPerIPInflightBodyBytes = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies
+	maxABCIResponseBytes       = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
+	bodyReadChunkBytes         = 32 << 10
+	maxPerIPInflightBodyBytes  = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies
+	maxPerIPInflightReplyBytes = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight replies
 )
 
 func perIPBodyLimit(globalLimit int64) int64 {
 	p := globalLimit / 8
 	if p > maxPerIPInflightBodyBytes {
 		p = maxPerIPInflightBodyBytes
+	}
+	if p < 1 {
+		p = 1
+	}
+	if p > globalLimit {
+		p = globalLimit
+	}
+	return p
+}
+
+func perIPReplyLimit(globalLimit int64) int64 {
+	p := globalLimit / 8
+	if p > maxPerIPInflightReplyBytes {
+		p = maxPerIPInflightReplyBytes
 	}
 	if p < 1 {
 		p = 1
@@ -98,17 +113,18 @@ func (b *bodyByteBudget) stats() (used int64, rejected uint64) {
 	return used, b.rejected503.Load()
 }
 
-// replyByteBudget bounds total in-flight buffered upstream reply bytes held
-// while writing responses to potentially slow clients.
+// replyByteBudget bounds total and per-IP in-flight buffered upstream reply
+// bytes held while writing responses to potentially slow clients.
 type replyByteBudget struct {
 	mu          sync.Mutex
 	used        int64
+	perIP       map[string]int64
 	rejected503 atomic.Uint64
 }
 
-func (b *replyByteBudget) exhausted(globalLimit int64) bool {
+func (b *replyByteBudget) exhausted(ip string, globalLimit, ipLimit int64) bool {
 	b.mu.Lock()
-	full := b.used >= globalLimit
+	full := b.used >= globalLimit || b.perIP[ip] >= ipLimit
 	b.mu.Unlock()
 	if full {
 		b.rejected503.Add(1)
@@ -116,21 +132,25 @@ func (b *replyByteBudget) exhausted(globalLimit int64) bool {
 	return full
 }
 
-func (b *replyByteBudget) tryAcquire(n, globalLimit int64) bool {
+func (b *replyByteBudget) tryAcquire(ip string, n, globalLimit, ipLimit int64) bool {
 	if n <= 0 {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.used+n > globalLimit {
+	if b.perIP == nil {
+		b.perIP = map[string]int64{}
+	}
+	if b.used+n > globalLimit || b.perIP[ip]+n > ipLimit {
 		b.rejected503.Add(1)
 		return false
 	}
 	b.used += n
+	b.perIP[ip] += n
 	return true
 }
 
-func (b *replyByteBudget) release(n int64) {
+func (b *replyByteBudget) release(ip string, n int64) {
 	if n <= 0 {
 		return
 	}
@@ -138,6 +158,11 @@ func (b *replyByteBudget) release(n int64) {
 	b.used -= n
 	if b.used < 0 {
 		b.used = 0
+	}
+	if cur := b.perIP[ip] - n; cur <= 0 {
+		delete(b.perIP, ip)
+	} else {
+		b.perIP[ip] = cur
 	}
 	b.mu.Unlock()
 }
@@ -992,7 +1017,9 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 	if replyLimit <= 0 {
 		replyLimit = defaultMaxInflightReplyBytes
 	}
-	if g.replyBudget.exhausted(replyLimit) {
+	replyIPLimit := perIPReplyLimit(replyLimit)
+	clientIP := g.clientIP(r)
+	if g.replyBudget.exhausted(clientIP, replyLimit, replyIPLimit) {
 		writeReplyBudget503(w)
 		return
 	}
@@ -1109,7 +1136,7 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		)
 		releaseReply := func() {
 			if heldReply > 0 {
-				g.replyBudget.release(heldReply)
+				g.replyBudget.release(clientIP, heldReply)
 				heldReply = 0
 			}
 		}
@@ -1120,7 +1147,7 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		for {
 			n, err := lr.Read(chunk[:])
 			if n > 0 {
-				if !g.replyBudget.tryAcquire(int64(n), replyLimit) {
+				if !g.replyBudget.tryAcquire(clientIP, int64(n), replyLimit, replyIPLimit) {
 					budgetDenied = true
 					break
 				}
