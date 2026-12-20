@@ -721,9 +721,38 @@ var ctxKey = ctxKeyType{}
 
 type proxyState struct {
 	b         *gatedBackend
+	clientCtx context.Context
+	bgCtx     context.Context
 	failed    bool
 	canRetry  bool
 	retryable bool
+}
+
+// drainOnCancelBody wraps an upstream response body so that if a downstream
+// client disconnects mid-response, closing the body drains remaining upstream
+// bytes until EOF or the bounded backend context expires before the gate slot
+// is released.
+type drainOnCancelBody struct {
+	io.ReadCloser
+	clientCtx context.Context
+	bgCtx     context.Context
+	done      bool
+}
+
+func (d *drainOnCancelBody) Read(p []byte) (int, error) {
+	n, err := d.ReadCloser.Read(p)
+	if err != nil {
+		d.done = true
+	}
+	return n, err
+}
+
+func (d *drainOnCancelBody) Close() error {
+	if !d.done && d.clientCtx != nil && d.clientCtx.Err() != nil && (d.bgCtx == nil || d.bgCtx.Err() == nil) {
+		_, _ = io.Copy(io.Discard, d.ReadCloser)
+		d.done = true
+	}
+	return d.ReadCloser.Close()
 }
 
 // ComputeGate is the bounded concurrency + per-contract gate for LCD compute queries.
@@ -773,6 +802,15 @@ func newComputeGate(g *Guard, poolName string, pc parsedCompute) *ComputeGate {
 		FlushInterval: 100 * time.Millisecond,
 		ModifyResponse: func(resp *http.Response) error {
 			stripHopByHop(resp.Header)
+			if resp.Request != nil {
+				if st, ok := resp.Request.Context().Value(ctxKey).(*proxyState); ok && resp.Body != nil {
+					resp.Body = &drainOnCancelBody{
+						ReadCloser: resp.Body,
+						clientCtx:  st.clientCtx,
+						bgCtx:      st.bgCtx,
+					}
+				}
+			}
 			return nil
 		},
 		ErrorHandler: cg.proxyError,
@@ -831,18 +869,18 @@ func (cg *ComputeGate) rewrite(pr *httputil.ProxyRequest) {
 func (cg *ComputeGate) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	st := r.Context().Value(ctxKey).(*proxyState)
 	st.failed = true
-	if isDialError(err) && st.canRetry && r.Context().Err() == nil {
+	if isDialError(err) && st.canRetry && st.clientCtx.Err() == nil {
 		st.b.errors.Add(1)
 		st.retryable = true
 		return
 	}
 	switch {
-	case errors.Is(r.Context().Err(), context.DeadlineExceeded):
-		st.b.errors.Add(1)
-		http.Error(w, "compute backend timeout", http.StatusGatewayTimeout)
-	case r.Context().Err() != nil:
+	case st.clientCtx.Err() != nil && !errors.Is(st.clientCtx.Err(), context.DeadlineExceeded):
 		st.b.canceled.Add(1)
 		w.WriteHeader(499)
+	case errors.Is(st.bgCtx.Err(), context.DeadlineExceeded):
+		st.b.errors.Add(1)
+		http.Error(w, "compute backend timeout", http.StatusGatewayTimeout)
 	default:
 		st.b.errors.Add(1)
 		http.Error(w, "compute backend error", http.StatusBadGateway)
@@ -851,17 +889,23 @@ func (cg *ComputeGate) proxyError(w http.ResponseWriter, r *http.Request, err er
 
 func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Request, body []byte, b *gatedBackend, timeout time.Duration, canRetry bool) (served, retryable bool) {
 	defer cg.ng.releaseWithCompute(b, true)
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	// Decouple upstream execution from client disconnect so dropping a client
+	// connection cannot free the compute slot while the backend keeps running.
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
 	defer cancel()
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
 		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	}
-	st := &proxyState{b: b, canRetry: canRetry}
-	reqCopy := r.WithContext(context.WithValue(ctx, ctxKey, st))
+	st := &proxyState{b: b, clientCtx: r.Context(), bgCtx: bgCtx, canRetry: canRetry}
+	reqCopy := r.WithContext(context.WithValue(bgCtx, ctxKey, st))
 	reqCopy.Body = io.NopCloser(bytes.NewReader(body))
 	reqCopy.ContentLength = int64(len(body))
 	cg.proxy.ServeHTTP(w, reqCopy)
+	if !st.failed && st.clientCtx.Err() != nil && !errors.Is(st.clientCtx.Err(), context.DeadlineExceeded) {
+		b.canceled.Add(1)
+		return false, false
+	}
 	return !st.failed, st.retryable
 }
 

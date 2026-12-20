@@ -441,10 +441,10 @@ func TestLCDPaginationLimitStrictFailClosed(t *testing.T) {
 		}
 	}
 
-	// Valid strict ASCII decimal limits and empty values remain allowed.
+	// Valid strict ASCII decimal limits remain allowed (empty/zero only on bounded paths).
 	for _, uri := range []string{
-		"/cosmos/auth/v1beta1/accounts?pagination.limit=",
-		"/cosmos/auth/v1beta1/accounts?pagination.limit=0",
+		"/cosmos/bank/v1beta1/balances/secret1abc?pagination.limit=",
+		"/cosmos/bank/v1beta1/balances/secret1abc?pagination.limit=0",
 		"/cosmos/auth/v1beta1/accounts?pagination.limit=1",
 		"/cosmos/auth/v1beta1/accounts?pagination.limit=500",
 		"/cosmos/bank/v1beta1/balances/secret1abc?pagination.limit=10000",
@@ -493,7 +493,7 @@ func TestLCDBracketQueryKeysRejected(t *testing.T) {
 	}
 
 	// Brackets inside query parameter values (not keys) remain valid.
-	if why := CheckLCD(false, http.MethodGet, "/cosmos/tx/v1beta1/txs?events=wasm.arr%3D%27%5B1%2C2%5D%27", "", nil); why != allow {
+	if why := CheckLCD(false, http.MethodGet, "/cosmos/tx/v1beta1/txs?events=tx.height%3D5&events=wasm.arr%3D%27%5B1%2C2%5D%27", "", nil); why != allow {
 		t.Fatalf("brackets in query value unexpectedly rejected: %q", why)
 	}
 
@@ -962,7 +962,7 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 	}))
 	defer rpcSrv.Close()
 
-	const budget = 128 * 1024 // 128 KiB global in-flight body budget (per-IP cap = 32 KiB)
+	const budget = 256 * 1024 // 256 KiB global in-flight body budget (per-IP cap = 32 KiB = 1/8)
 	raw, _ := json.Marshal(Config{
 		RPCBackends:          []BackendEntry{{Name: "rpc0", URL: rpcSrv.URL, HealthURL: rpcSrv.URL + "/health"}},
 		LCDBackends:          []BackendEntry{{Name: "lcd0", URL: lcd.srv.URL, HealthURL: lcd.srv.URL + "/health"}},
@@ -985,13 +985,13 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 		return http.DefaultClient.Do(req)
 	}
 
-	// Build ~30 KiB bodies (under the 32 KiB per-IP limit); 4 concurrent requests
-	// across 4 distinct IPs consume ~120 KiB of the 128 KiB global budget.
+	// Build ~30 KiB bodies (under the 32 KiB per-IP limit); 8 concurrent requests
+	// across 8 distinct IPs consume ~240 KiB of the 256 KiB global budget.
 	rpcBody := `{"jsonrpc":"2.0","id":1,"method":"status","params":{"pad":"` + strings.Repeat("a", 30*1024) + `"}}`
 	lcdBody := `{"tx_bytes":"` + strings.Repeat("A", 30*1024) + `","mode":"BROADCAST_MODE_SYNC"}`
 
-	rpcDone := make(chan int, 2)
-	for i, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+	rpcDone := make(chan int, 4)
+	for i, ip := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.11", "192.0.2.12"} {
 		go func(idx int, ip string) {
 			resp, err := postFromIP("http://"+rpcAddr+"/", ip, strings.NewReader(rpcBody), int64(len(rpcBody)))
 			if err != nil {
@@ -1003,8 +1003,8 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 			rpcDone <- resp.StatusCode
 		}(i, ip)
 	}
-	lcdDone := make(chan int, 2)
-	for i, ip := range []string{"192.0.2.3", "192.0.2.4"} {
+	lcdDone := make(chan int, 4)
+	for i, ip := range []string{"192.0.2.3", "192.0.2.4", "192.0.2.13", "192.0.2.14"} {
 		go func(idx int, ip string) {
 			resp, err := postFromIP("http://"+lcdAddr+"/cosmos/tx/v1beta1/txs", ip, strings.NewReader(lcdBody), int64(len(lcdBody)))
 			if err != nil {
@@ -1018,15 +1018,15 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && (rpcInFlight.Load() < 2 || lcd.cur.Load() < 2) {
+	for time.Now().Before(deadline) && (rpcInFlight.Load() < 4 || lcd.cur.Load() < 4) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if rpcInFlight.Load() != 2 || lcd.cur.Load() != 2 {
-		t.Fatalf("expected 2 RPC and 2 LCD requests in flight: rpc=%d lcd=%d", rpcInFlight.Load(), lcd.cur.Load())
+	if rpcInFlight.Load() != 4 || lcd.cur.Load() != 4 {
+		t.Fatalf("expected 4 RPC and 4 LCD requests in flight: rpc=%d lcd=%d", rpcInFlight.Load(), lcd.cur.Load())
 	}
 
-	// 1) Known Content-Length request from a fresh IP exceeding remaining ~8 KiB global budget -> 503 Retry-After: 1.
-	overflowBody := `{"jsonrpc":"2.0","id":2,"method":"status","params":{"pad":"` + strings.Repeat("b", 16*1024) + `"}}`
+	// 1) Known Content-Length request from a fresh IP exceeding remaining ~16 KiB global budget -> 503 Retry-After: 1.
+	overflowBody := `{"jsonrpc":"2.0","id":2,"method":"status","params":{"pad":"` + strings.Repeat("b", 24*1024) + `"}}`
 	resp, err := postFromIP("http://"+rpcAddr+"/", "192.0.2.5", strings.NewReader(overflowBody), int64(len(overflowBody)))
 	if err != nil {
 		t.Fatal(err)
@@ -1036,9 +1036,9 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 		t.Fatalf("global budget exhaustion on RPC: got %d Retry-After=%q, want 503/1", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 
-	// 2) Chunked (Content-Length: -1) request on LCD exceeding remaining ~8 KiB -> 503.
+	// 2) Chunked (Content-Length: -1) request on LCD exceeding remaining ~16 KiB -> 503.
 	resp2, err := postFromIP("http://"+lcdAddr+"/cosmos/tx/v1beta1/txs", "192.0.2.6",
-		io.NopCloser(bytes.NewReader([]byte(strings.Repeat("x", 16*1024)))), -1)
+		io.NopCloser(bytes.NewReader([]byte(strings.Repeat("x", 24*1024)))), -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1048,7 +1048,7 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 	}
 
 	// 3) Per-IP ceiling check: IP 192.0.2.1 already holds ~30 KiB (cap = 32 KiB), so even a 4 KiB
-	// body from 192.0.2.1 returns 503 while a 4 KiB body from fresh IP 192.0.2.7 fits in remaining ~8 KiB!
+	// body from 192.0.2.1 returns 503 while a 4 KiB body from fresh IP 192.0.2.7 fits in remaining ~16 KiB!
 	smallBody := `{"jsonrpc":"2.0","id":9,"method":"status","params":{"pad":"` + strings.Repeat("c", 4*1024) + `"}}`
 	respIP, err := postFromIP("http://"+rpcAddr+"/", "192.0.2.1", strings.NewReader(smallBody), int64(len(smallBody)))
 	if err != nil {
@@ -1067,7 +1067,7 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 	// Release held requests and verify clean budget release to 0.
 	close(rpcHold)
 	close(holdLCD)
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 4; i++ {
 		if c := <-rpcDone; c != http.StatusOK {
 			t.Fatalf("held RPC request #%d failed: %d", i, c)
 		}
@@ -1104,7 +1104,12 @@ func TestGlobalRequestBodyByteBudget503AndCleanRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintf(rawConn, "POST / HTTP/1.1\r\nHost: rpc.example.com\r\nContent-Type: application/json\r\nContent-Length: 32768\r\n\r\n{\"jsonrpc\":\"2.0\"")
+	fmt.Fprintf(rawConn, "POST / HTTP/1.1\r\nHost: rpc.example.com\r\nContent-Type: application/json\r\nContent-Length: 32768\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\"")
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+		_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.Copy(io.Discard, rawConn)
+	}
 	rawConn.Close()
 
 	deadline = time.Now().Add(2 * time.Second)

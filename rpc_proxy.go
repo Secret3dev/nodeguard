@@ -28,15 +28,30 @@ import (
 )
 
 const (
-	maxABCIResponseBytes      = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
-	bodyReadChunkBytes        = 32 << 10
-	maxPerIPInflightBodyBytes = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies
+	maxABCIResponseBytes       = 8 << 20 // 8 MiB buffered ABCI response cap for early slot release
+	bodyReadChunkBytes         = 32 << 10
+	maxPerIPInflightBodyBytes  = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies
+	maxPerIPInflightReplyBytes = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight replies
 )
 
 func perIPBodyLimit(globalLimit int64) int64 {
-	p := globalLimit / 4
+	p := globalLimit / 8
 	if p > maxPerIPInflightBodyBytes {
 		p = maxPerIPInflightBodyBytes
+	}
+	if p < 1 {
+		p = 1
+	}
+	if p > globalLimit {
+		p = globalLimit
+	}
+	return p
+}
+
+func perIPReplyLimit(globalLimit int64) int64 {
+	p := globalLimit / 8
+	if p > maxPerIPInflightReplyBytes {
+		p = maxPerIPInflightReplyBytes
 	}
 	if p < 1 {
 		p = 1
@@ -98,6 +113,67 @@ func (b *bodyByteBudget) stats() (used int64, rejected uint64) {
 	return used, b.rejected503.Load()
 }
 
+// replyByteBudget bounds total and per-IP in-flight buffered upstream reply
+// bytes held while writing responses to potentially slow clients.
+type replyByteBudget struct {
+	mu          sync.Mutex
+	used        int64
+	perIP       map[string]int64
+	rejected503 atomic.Uint64
+}
+
+func (b *replyByteBudget) exhausted(ip string, globalLimit, ipLimit int64) bool {
+	b.mu.Lock()
+	full := b.used >= globalLimit || b.perIP[ip] >= ipLimit
+	b.mu.Unlock()
+	if full {
+		b.rejected503.Add(1)
+	}
+	return full
+}
+
+func (b *replyByteBudget) tryAcquire(ip string, n, globalLimit, ipLimit int64) bool {
+	if n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.perIP == nil {
+		b.perIP = map[string]int64{}
+	}
+	if b.used+n > globalLimit || b.perIP[ip]+n > ipLimit {
+		b.rejected503.Add(1)
+		return false
+	}
+	b.used += n
+	b.perIP[ip] += n
+	return true
+}
+
+func (b *replyByteBudget) release(ip string, n int64) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		b.used = 0
+	}
+	if cur := b.perIP[ip] - n; cur <= 0 {
+		delete(b.perIP, ip)
+	} else {
+		b.perIP[ip] = cur
+	}
+	b.mu.Unlock()
+}
+
+func (b *replyByteBudget) stats() (used int64, rejected uint64) {
+	b.mu.Lock()
+	used = b.used
+	b.mu.Unlock()
+	return used, b.rejected503.Load()
+}
+
 type healthEntry struct {
 	healthy     bool
 	consecFails int
@@ -129,9 +205,10 @@ type Guard struct {
 	gate         *ComputeGate // default pool compute gate
 	abciGate     *ABCIGate    // default pool RPC ABCI gate
 
-	ua         *uaLimiter
-	ws         wsSlots
-	bodyBudget bodyByteBudget
+	ua          *uaLimiter
+	ws          wsSlots
+	bodyBudget  bodyByteBudget
+	replyBudget replyByteBudget
 
 	dialFunc         func(ctx context.Context, network, addr string) (net.Conn, error)
 	dialTimeout      time.Duration
@@ -815,7 +892,7 @@ func jsonRPCBusyError(v *RPCVerdict, msg string) []byte {
 func writeABCI429(w http.ResponseWriter, v *RPCVerdict, msg string) {
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Cache-Control", "no-store")
-	if v != nil && v.HasABCIQuery {
+	if v != nil && (v.HasABCIQuery || v.HasSearch) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write(append(jsonRPCBusyError(v, msg), '\n'))
@@ -915,9 +992,18 @@ func writeBodyReadError(w http.ResponseWriter, status int) {
 	}
 }
 
+func writeReplyBudget503(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "reply memory budget exhausted, retry", http.StatusServiceUnavailable)
+}
+
 // serveGatedABCI acquires an ABCI gate slot with dial-error failover across
-// healthy peers and buffers responses up to maxABCIResponseBytes so the
-// backend slot is released before slow downstream clients finish draining.
+// healthy peers and buffers responses up to maxABCIResponseBytes (charged to
+// the shared in-flight reply byte budget until the client write finishes) so
+// the backend slot is released before slow downstream clients finish draining.
+// Upstream execution uses a cancel-detached bounded context so a client
+// hang-up cannot release the backend slot while the backend keeps executing.
 // When computeCap > 0, the slot also consumes from the shared per-physical-host
 // compute concurrency pool.
 func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []byte, gate *ABCIGate, kind string, computeCap int, v *RPCVerdict) {
@@ -926,6 +1012,16 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		client = g.rpcClient
 	} else {
 		client = g.lcdClient
+	}
+	replyLimit := g.config().maxInflightReplyBytes
+	if replyLimit <= 0 {
+		replyLimit = defaultMaxInflightReplyBytes
+	}
+	replyIPLimit := perIPReplyLimit(replyLimit)
+	clientIP := g.clientIP(r)
+	if g.replyBudget.exhausted(clientIP, replyLimit, replyIPLimit) {
+		writeReplyBudget503(w)
+		return
 	}
 	isCompute := computeCap > 0
 	timeout := gate.backendTimeout()
@@ -957,7 +1053,9 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		// Detach upstream execution from client disconnect so hanging up cannot
+		// free the gate slot while the backend continues running the query.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
 		target := *b.target
 		target.Path = joinPath(b.target.Path, r.URL.Path)
 		target.RawQuery = r.URL.RawQuery
@@ -1016,10 +1114,65 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			return
 		}
 
-		// Read up to maxABCIResponseBytes while holding the gate slot; if the
-		// full upstream body fits, close upstream and release the slot before
-		// writing to a potentially slow client.
-		buf, readErr := io.ReadAll(io.LimitReader(resp.Body, maxABCIResponseBytes+1))
+		// If the client already hung up while the backend was executing, drain
+		// the upstream body until EOF/timeout before releasing the gate slot.
+		if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			cancel()
+			gate.releaseCompute(b, isCompute)
+			b.canceled.Add(1)
+			w.WriteHeader(499)
+			return
+		}
+
+		// Read up to maxABCIResponseBytes while holding the gate slot and
+		// charging each chunk to the shared in-flight reply memory budget.
+		var (
+			buf          []byte
+			heldReply    int64
+			readErr      error
+			budgetDenied bool
+		)
+		releaseReply := func() {
+			if heldReply > 0 {
+				g.replyBudget.release(clientIP, heldReply)
+				heldReply = 0
+			}
+		}
+		defer releaseReply()
+
+		var chunk [bodyReadChunkBytes]byte
+		lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
+		for {
+			n, err := lr.Read(chunk[:])
+			if n > 0 {
+				if !g.replyBudget.tryAcquire(clientIP, int64(n), replyLimit, replyIPLimit) {
+					budgetDenied = true
+					break
+				}
+				heldReply += int64(n)
+				buf = append(buf, chunk[:n]...)
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				readErr = err
+				break
+			}
+		}
+
+		if budgetDenied {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			cancel()
+			gate.releaseCompute(b, isCompute)
+			releaseReply()
+			writeReplyBudget503(w)
+			return
+		}
+
 		fullBuffered := len(buf) <= maxABCIResponseBytes && readErr == nil
 		if fullBuffered {
 			resp.Body.Close()
@@ -1031,12 +1184,17 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			resp.Body.Close()
 			cancel()
 			gate.releaseCompute(b, isCompute)
+			releaseReply()
 			if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 				b.canceled.Add(1)
 				w.WriteHeader(499)
 				return
 			}
 			b.errors.Add(1)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				http.Error(w, "backend timeout", http.StatusGatewayTimeout)
+				return
+			}
 			http.Error(w, "backend error", http.StatusBadGateway)
 			return
 		}
@@ -1054,13 +1212,21 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			w.Header()[k] = vs
 		}
 		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(buf)
+		_, writeErr := w.Write(buf)
+		buf = nil
+		releaseReply()
 		if !fullBuffered {
-			_, copyErr := io.Copy(w, resp.Body)
+			var copyErr error
+			if writeErr == nil {
+				_, copyErr = io.Copy(w, resp.Body)
+			}
+			if (writeErr != nil || copyErr != nil) && ctx.Err() == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+			}
 			resp.Body.Close()
 			cancel()
 			gate.releaseCompute(b, isCompute)
-			if copyErr != nil {
+			if writeErr != nil || copyErr != nil {
 				b.errors.Add(1)
 				panic(http.ErrAbortHandler)
 			}
@@ -1085,6 +1251,15 @@ func isRPCABCIPath(r *http.Request) bool {
 		rawPath = r.URL.RawPath
 	}
 	return strings.ToLower(path.Clean("/"+decodePathLenient(rawPath))) == "/abci_query"
+}
+
+func isRPCSearchPath(r *http.Request) bool {
+	rawPath := r.URL.Path
+	if r.URL.RawPath != "" {
+		rawPath = r.URL.RawPath
+	}
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	return clean == "/tx_search" || clean == "/block_search"
 }
 
 func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1131,7 +1306,7 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !isGenuineCORSPreflight(r, body) || isRPCABCIPath(r) {
+	if !isGenuineCORSPreflight(r, body) || isRPCABCIPath(r) || isRPCSearchPath(r) {
 		isABCI, isCompute, invalidCompute, contracts := inspectRPCABCI(r, body, v)
 		if invalidCompute {
 			h.guard.rpcBlocked.Add(1)
@@ -1163,6 +1338,10 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				computeCap = pc.perNodeMax
 			}
 			h.guard.serveGatedABCI(w, r, body, ps.abciGate, "rpc", computeCap, v)
+			return
+		}
+		if isRPCSearchPath(r) || (v != nil && v.HasSearch) {
+			h.guard.serveGatedABCI(w, r, body, ps.abciGate, "rpc", 0, v)
 			return
 		}
 	}
@@ -1253,7 +1432,7 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ps.computeGate.ServeComputeMany(w, r, body, contracts)
 			return
 		}
-		if isABCI {
+		if isABCI || isGatedLCDListOrSearch(r.Method, rawPath, r.Header.Get("Content-Type")) {
 			h.guard.serveGatedABCI(w, r, body, ps.lcdABCIGate, "lcd", 0, nil)
 			return
 		}
@@ -1419,6 +1598,7 @@ type HealthStatus struct {
 	ABCI                GateSnapshot          `json:"abci"`
 	WS                  WSHealth              `json:"ws"`
 	BodyBudget          BodyBudgetHealth      `json:"body_budget"`
+	ReplyBudget         BodyBudgetHealth      `json:"reply_budget"`
 	UARateLimits        UARateLimitSnapshot   `json:"ua_rate_limits"`
 	Pools               map[string]PoolHealth `json:"pools,omitempty"`
 }
@@ -1525,6 +1705,7 @@ func (g *Guard) Snapshot() HealthStatus {
 
 	wsOpen, wsClients := g.ws.count()
 	bodyUsed, bodyRej := g.bodyBudget.stats()
+	replyUsed, replyRej := g.replyBudget.stats()
 	status := "ok"
 	if degraded {
 		status = "degraded"
@@ -1560,6 +1741,11 @@ func (g *Guard) Snapshot() HealthStatus {
 			InFlightBytes: bodyUsed,
 			MaxBytes:      cfg.maxInflightBodyBytes,
 			Rejected503:   bodyRej,
+		},
+		ReplyBudget: BodyBudgetHealth{
+			InFlightBytes: replyUsed,
+			MaxBytes:      cfg.maxInflightReplyBytes,
+			Rejected503:   replyRej,
 		},
 		UARateLimits: g.ua.snapshot(),
 		Pools:        poolsHealth,

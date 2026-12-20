@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -31,6 +32,7 @@ const (
 	maxSubscribeQueryLen         = 512
 	maxSubscribePredicates       = 8
 	maxWSSubscriptionsPerSession = 5
+	maxSearchHeightRange         = 100
 	txsPath                      = "/cosmos/tx/v1beta1/txs"
 	lcdABCIQueryPath             = "/cosmos/base/tendermint/v1beta1/abci_query"
 	grpcWebABCIQuery             = "/cosmos.base.tendermint.v1beta1.service/abciquery"
@@ -119,7 +121,26 @@ var (
 	reScanOperator = regexp.MustCompile(`(?:^|[^a-z0-9_.])(?:exists|contains)(?:$|[^a-z0-9_])`)
 )
 
-func isUnboundedSearch(q string) bool {
+// narrowTxSelectorKeys lists exact-match tx_search / GetTxsEvent attribute keys
+// that scope a search to a narrow entity (hash, account, IBC packet, proposal)
+// rather than broad module/action scans.
+var narrowTxSelectorKeys = map[string]bool{
+	"tx.hash":                               true,
+	"message.sender":                        true,
+	"transfer.recipient":                    true,
+	"transfer.sender":                       true,
+	"coin_spent.spender":                    true,
+	"coin_received.receiver":                true,
+	"send_packet.packet_sequence":           true,
+	"recv_packet.packet_sequence":           true,
+	"acknowledge_packet.packet_sequence":    true,
+	"write_acknowledgement.packet_sequence": true,
+	"timeout_packet.packet_sequence":        true,
+	"proposal_vote.proposal_id":             true,
+	"submit_proposal.proposal_id":           true,
+}
+
+func isUnboundedSubscribe(q string) bool {
 	if strings.TrimSpace(q) == "" {
 		return true
 	}
@@ -139,6 +160,265 @@ func isUnboundedSearch(q string) bool {
 		}
 	}
 	return false
+}
+
+type searchPredicate struct {
+	key    string
+	op     string
+	val    string
+	quoted bool
+}
+
+func isSearchIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+func isValidSearchKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	hasAlpha := false
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c >= 'a' && c <= 'z' {
+			hasAlpha = true
+			continue
+		}
+		if (c >= '0' && c <= '9') || c == '_' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return hasAlpha
+}
+
+// parseSearchPredicates splits a CometBFT event query into AND-separated
+// comparison predicates outside single quotes, rejecting unbalanced quotes,
+// OR/EXISTS/CONTAINS operators, and malformed predicates.
+func parseSearchPredicates(q string) ([]searchPredicate, bool) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return nil, false
+	}
+	var parts []string
+	inQuote := false
+	start := 0
+	for i := 0; i < len(q); i++ {
+		c := q[i]
+		if c == '\'' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		if c == '"' || c == '`' {
+			return nil, false
+		}
+		// Match whole-word case-insensitive AND / OR / EXISTS / CONTAINS.
+		if i == 0 || !isSearchIdentChar(q[i-1]) {
+			rem := q[i:]
+			if len(rem) >= 3 && strings.EqualFold(rem[:3], "and") && (len(rem) == 3 || !isSearchIdentChar(rem[3])) {
+				parts = append(parts, q[start:i])
+				i += 2
+				start = i + 1
+				continue
+			}
+			if len(rem) >= 2 && strings.EqualFold(rem[:2], "or") && (len(rem) == 2 || !isSearchIdentChar(rem[2])) {
+				return nil, false
+			}
+			if len(rem) >= 6 && strings.EqualFold(rem[:6], "exists") && (len(rem) == 6 || !isSearchIdentChar(rem[6])) {
+				return nil, false
+			}
+			if len(rem) >= 8 && strings.EqualFold(rem[:8], "contains") && (len(rem) == 8 || !isSearchIdentChar(rem[8])) {
+				return nil, false
+			}
+		}
+	}
+	if inQuote {
+		return nil, false
+	}
+	parts = append(parts, q[start:])
+
+	preds := make([]searchPredicate, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			return nil, false
+		}
+		opIdx := -1
+		opLen := 0
+		inQ := false
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if c == '\'' {
+				inQ = !inQ
+				continue
+			}
+			if inQ {
+				continue
+			}
+			if c == '=' || c == '<' || c == '>' {
+				if opIdx >= 0 {
+					return nil, false
+				}
+				opIdx = i
+				opLen = 1
+				if (c == '<' || c == '>') && i+1 < len(seg) && seg[i+1] == '=' {
+					opLen = 2
+					i++
+				}
+			}
+		}
+		if opIdx < 0 {
+			return nil, false
+		}
+		key := strings.ToLower(strings.TrimSpace(seg[:opIdx]))
+		if !isValidSearchKey(key) {
+			return nil, false
+		}
+		op := seg[opIdx : opIdx+opLen]
+		valRaw := strings.TrimSpace(seg[opIdx+opLen:])
+		if valRaw == "" {
+			return nil, false
+		}
+		var val string
+		quoted := false
+		if valRaw[0] == '\'' {
+			if len(valRaw) < 2 || valRaw[len(valRaw)-1] != '\'' {
+				return nil, false
+			}
+			inner := valRaw[1 : len(valRaw)-1]
+			if strings.ContainsRune(inner, '\'') {
+				return nil, false
+			}
+			val = inner
+			quoted = true
+		} else {
+			if strings.ContainsAny(valRaw, " \t\r\n'\"`") {
+				return nil, false
+			}
+			val = valRaw
+		}
+		preds = append(preds, searchPredicate{key: key, op: op, val: val, quoted: quoted})
+	}
+	return preds, len(preds) > 0
+}
+
+func parseStrictDecimalUint(s string) (uint64, bool) {
+	if !isStrictDecimalUint(s) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// isBoundedSearchClauses validates that one or more AND-ed search clauses
+// contain only safe predicates (no EXISTS/CONTAINS/OR, no non-height ranges,
+// and any height range must be two-sided with span <= maxSearchHeightRange)
+// and include at least one narrow selector (tx.hash, bounded/exact tx.height,
+// or an allowlisted address/packet/proposal key; block.height for block_search).
+func isBoundedSearchClauses(kind string, clauses []string) bool {
+	heightKey := "tx.height"
+	if kind == "block" {
+		heightKey = "block.height"
+	}
+	var allPreds []searchPredicate
+	nonEmpty := false
+	for _, raw := range clauses {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		nonEmpty = true
+		preds, ok := parseSearchPredicates(raw)
+		if !ok {
+			return false
+		}
+		// Also verify repeated percent-decoding cannot introduce hidden operators.
+		if dec := decodeRepeated(raw); dec != raw {
+			if _, decOK := parseSearchPredicates(dec); !decOK {
+				return false
+			}
+		}
+		allPreds = append(allPreds, preds...)
+	}
+	if !nonEmpty || len(allPreds) == 0 {
+		return false
+	}
+	hasNarrow := false
+	hasLo := false
+	hasHi := false
+	var minLo, maxHi uint64
+	for _, p := range allPreds {
+		switch p.op {
+		case "<", "<=", ">", ">=":
+			if p.key != heightKey || p.quoted {
+				return false
+			}
+			n, ok := parseStrictDecimalUint(p.val)
+			if !ok {
+				return false
+			}
+			switch p.op {
+			case ">=":
+				if !hasLo || n > minLo {
+					minLo = n
+					hasLo = true
+				}
+			case ">":
+				if n == math.MaxUint64 {
+					return false
+				}
+				lo := n + 1
+				if !hasLo || lo > minLo {
+					minLo = lo
+					hasLo = true
+				}
+			case "<=":
+				if !hasHi || n < maxHi {
+					maxHi = n
+					hasHi = true
+				}
+			case "<":
+				if n == 0 {
+					return false
+				}
+				hi := n - 1
+				if !hasHi || hi < maxHi {
+					maxHi = hi
+					hasHi = true
+				}
+			}
+		case "=":
+			if p.key == heightKey {
+				if _, ok := parseStrictDecimalUint(p.val); !ok {
+					return false
+				}
+				hasNarrow = true
+			} else if kind == "tx" && narrowTxSelectorKeys[p.key] {
+				if strings.TrimSpace(p.val) == "" {
+					return false
+				}
+				hasNarrow = true
+			}
+		default:
+			return false
+		}
+	}
+	if hasLo || hasHi {
+		if !hasLo || !hasHi || minLo > maxHi || maxHi-minLo > maxSearchHeightRange {
+			return false
+		}
+		hasNarrow = true
+	}
+	return hasNarrow
+}
+
+func isUnboundedSearch(q string) bool {
+	return !isBoundedSearchClauses("tx", []string{q})
 }
 
 func uriArgCandidates(raw string) []string {
@@ -214,7 +494,7 @@ func checkSubscribeQuery(q string) Reason {
 	if len(dec) > maxSubscribeQueryLen {
 		return reasonSubscribe
 	}
-	if isUnboundedSearch(q) {
+	if isUnboundedSubscribe(q) {
 		return reasonSubscribe
 	}
 	if countQueryPredicates(q) > maxSubscribePredicates || countQueryPredicates(dec) > maxSubscribePredicates {
@@ -296,7 +576,15 @@ func checkSearchPagination(pages, perPages []string, forceDefaultPerPage bool) R
 	return allow
 }
 
-func checkMethodArgs(method string, args map[string][]string) Reason {
+type abciDataMode uint8
+
+const (
+	abciDataRPCURI abciDataMode = iota
+	abciDataJSONRPC
+	abciDataLCDREST
+)
+
+func checkMethodArgs(method string, args map[string][]string, dataMode abciDataMode) Reason {
 	switch method {
 	case "abci_query":
 		for _, p := range args["path"] {
@@ -304,13 +592,20 @@ func checkMethodArgs(method string, args map[string][]string) Reason {
 				return reasonSubspace
 			}
 		}
+		if why := checkABCIQueryPagination(args["path"], args["data"], dataMode); why != allow {
+			return why
+		}
 	case "tx_search", "block_search":
+		kind := "tx"
+		if method == "block_search" {
+			kind = "block"
+		}
 		qs := args["query"]
 		if len(qs) == 0 {
 			return reasonUnbounded
 		}
 		for _, q := range qs {
-			if isUnboundedSearch(q) {
+			if !isBoundedSearchClauses(kind, []string{q}) {
 				return reasonUnbounded
 			}
 		}
@@ -358,6 +653,14 @@ func CheckRPCURI(method string, u *url.URL, form url.Values) Reason {
 		var vals []string
 		nonEmpty := false
 		for _, r := range raws {
+			if name == "tx_search" || name == "block_search" {
+				eff := uriArgEffective(r)
+				vals = append(vals, eff)
+				if strings.TrimSpace(eff) != "" {
+					nonEmpty = true
+				}
+				continue
+			}
 			for _, c := range uriArgCandidates(r) {
 				vals = append(vals, c)
 			}
@@ -369,6 +672,14 @@ func CheckRPCURI(method string, u *url.URL, form url.Values) Reason {
 			vals = append(vals, "")
 		}
 		args[an] = vals
+	}
+	if name == "abci_query" {
+		var dataRaws []string
+		dataRaws = append(dataRaws, valuesFold(query, "data")...)
+		dataRaws = append(dataRaws, valuesFold(form, "data")...)
+		if len(dataRaws) > 0 {
+			args["data"] = dataRaws
+		}
 	}
 	if name == "tx_search" || name == "block_search" {
 		for _, an := range []string{"page", "per_page"} {
@@ -383,7 +694,7 @@ func CheckRPCURI(method string, u *url.URL, form url.Values) Reason {
 			}
 		}
 	}
-	return checkMethodArgs(name, args)
+	return checkMethodArgs(name, args, abciDataRPCURI)
 }
 
 // ---- JSON-RPC (POST / and /websocket) -------------------------------------
@@ -485,6 +796,14 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 				}
 				continue
 			}
+			if method == "abci_query" && lk == "data" {
+				s, ok := stringArg(raw)
+				if !ok {
+					return nil, false
+				}
+				args["data"] = append(args["data"], s)
+				continue
+			}
 			if isSearch && (lk == "page" || lk == "per_page") {
 				if key != lk {
 					args["__bad_page_key__"] = []string{"1"}
@@ -532,6 +851,13 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 			return nil, false
 		}
 		args[names[0]] = []string{s}
+		if method == "abci_query" && len(a) >= 2 {
+			d, ok := stringArg(a[1])
+			if !ok {
+				return nil, false
+			}
+			args["data"] = []string{d}
+		}
 		if method == "tx_search" || method == "block_search" {
 			for i, name := range names {
 				if (name == "page" || name == "per_page") && i < len(a) {
@@ -565,7 +891,7 @@ func checkRPCRequest(req rpcRequest) Reason {
 	if !ok {
 		return reasonParse
 	}
-	return checkMethodArgs(method, args)
+	return checkMethodArgs(method, args, abciDataJSONRPC)
 }
 
 type subOpKind uint8
@@ -587,6 +913,7 @@ type RPCVerdict struct {
 	Batch              bool
 	TotalReqs          int
 	HasABCIQuery       bool
+	HasSearch          bool
 	HasComputeABCI     bool
 	HasSubOp           bool
 	ComputeContracts   []string
@@ -706,6 +1033,45 @@ func rawObjectHasABCIMethod(raw json.RawMessage) bool {
 	return false
 }
 
+func rawObjectHasSearchMethod(raw json.RawMessage) bool {
+	low := bytes.ToLower(raw)
+	if !bytes.Contains(low, []byte("tx_search")) && !bytes.Contains(low, []byte("block_search")) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return false
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(key), "method") {
+			var m string
+			if json.Unmarshal(val, &m) == nil {
+				switch strings.ToLower(strings.TrimSpace(m)) {
+				case "tx_search", "block_search":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // collectSyntheticBuckets returns all distinct synthetic listing bucket keys
 // matched across compute path candidates and reports whether any candidate is a
 // non-listing compute path (e.g. QuerySecretContract).
@@ -785,6 +1151,7 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 	first := true
 	totalReqs := 0
 	abciCount := 0
+	searchCount := 0
 	for {
 		var raw json.RawMessage
 		err := dec.Decode(&raw)
@@ -865,10 +1232,14 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 				abciCount++
 				inspectJSONRPCABCI(r, &v)
 			}
+			if method == "tx_search" || method == "block_search" || rawObjectHasSearchMethod(item.raw) {
+				v.HasSearch = true
+				searchCount++
+			}
 		}
 	}
 	v.TotalReqs = totalReqs
-	if abciCount > 1 || (v.HasComputeABCI && (v.Batch || totalReqs > 1)) {
+	if abciCount+searchCount > 1 || (v.HasComputeABCI && (v.Batch || totalReqs > 1)) {
 		if v.Reason == allow {
 			v.Reason = reasonBatchABCI
 		}
@@ -928,6 +1299,48 @@ var boundedPagePaths = []*regexp.Regexp{
 func isBoundedPagePath(p string) bool {
 	for _, re := range boundedPagePaths {
 		if re.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
+var unboundedPaginatedRESTPaths = []*regexp.Regexp{
+	regexp.MustCompile(`^/cosmos/auth/v1beta1/accounts$`),
+	regexp.MustCompile(`^/cosmos/bank/v1beta1/supply$`),
+	regexp.MustCompile(`^/cosmos/bank/v1beta1/denoms_metadata$`),
+	regexp.MustCompile(`^/cosmos/bank/v1beta1/denom_owners/[^/]+$`),
+	regexp.MustCompile(`^/cosmos/bank/v1beta1/denom_owners_by_query$`),
+	regexp.MustCompile(`^/cosmos/staking/v1beta1/validators/[^/]+/delegations$`),
+	regexp.MustCompile(`^/cosmos/staking/v1beta1/validators/[^/]+/unbonding_delegations$`),
+	regexp.MustCompile(`^/cosmos/staking/v1beta1/redelegations$`),
+	regexp.MustCompile(`^/cosmos/gov/v1(?:beta1)?/proposals/[^/]+/(?:votes|deposits)$`),
+	regexp.MustCompile(`^/cosmos/authz/v1beta1/grants(?:/(?:granter|grantee)/[^/]+)?$`),
+	regexp.MustCompile(`^/cosmos/feegrant/v1beta1/allowances/[^/]+$`),
+	regexp.MustCompile(`^/cosmos/feegrant/v1beta1/issued/[^/]+$`),
+	regexp.MustCompile(`^/cosmos/slashing/v1beta1/signing_infos$`),
+	regexp.MustCompile(`^/cosmos/evidence/v1beta1/evidence$`),
+	regexp.MustCompile(`^/cosmos/tx/v1beta1/txs/block/[^/]+$`),
+	regexp.MustCompile(`^/ibc/core/channel/v1/channels/[^/]+/ports/[^/]+/(?:packet_commitments|packet_acknowledgements)$`),
+	regexp.MustCompile(`^/ibc/core/client/v1/consensus_states/[^/]+$`),
+	regexp.MustCompile(`^/ibc/core/client/v1/consensus_states/[^/]+/heights$`),
+	regexp.MustCompile(`^/cosmwasm/wasm/v1/code$`),
+	regexp.MustCompile(`^/cosmwasm/wasm/v1/code/[^/]+/contracts$`),
+	regexp.MustCompile(`^/cosmwasm/wasm/v1/contract/[^/]+/(?:history|state)$`),
+}
+
+func isUnboundedPaginatedRESTPath(p string) bool {
+	for _, re := range unboundedPaginatedRESTPaths {
+		if re.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyPaginationParam(query url.Values) bool {
+	for k := range query {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(k)), "pagination.") {
 			return true
 		}
 	}
@@ -1030,25 +1443,37 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 		return allow
 	}
 	if clean == lcdABCIQueryPath {
-		for _, p := range valuesFold(query, "path") {
+		paths := valuesFold(query, "path")
+		for _, p := range paths {
 			if isBlockedABCIPath(p) {
 				return reasonSubspace
 			}
 		}
+		if why := checkABCIQueryPagination(paths, valuesFold(query, "data"), abciDataLCDREST); why != allow {
+			return why
+		}
 	}
 	if clean == txsPath {
-		qs := append(valuesFold(query, "query"), valuesFold(query, "events")...)
-		nonEmpty := false
-		for _, q := range qs {
-			if strings.TrimSpace(q) == "" {
-				continue
+		var queryVals, eventVals []string
+		for _, q := range valuesFold(query, "query") {
+			if strings.TrimSpace(q) != "" {
+				queryVals = append(queryVals, q)
 			}
-			nonEmpty = true
-			if isUnboundedSearch(q) {
+		}
+		for _, ev := range valuesFold(query, "events") {
+			if strings.TrimSpace(ev) != "" {
+				eventVals = append(eventVals, ev)
+			}
+		}
+		if len(queryVals) == 0 && len(eventVals) == 0 {
+			return reasonUnbounded
+		}
+		for _, q := range queryVals {
+			if !isBoundedSearchClauses("tx", []string{q}) {
 				return reasonUnbounded
 			}
 		}
-		if !nonEmpty {
+		if len(eventVals) > 0 && !isBoundedSearchClauses("tx", eventVals) {
 			return reasonUnbounded
 		}
 		if hasNonExactKey(query, "limit") || hasNonExactKey(query, "page") {
@@ -1092,16 +1517,42 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 			}
 		}
 	}
-	if overLimit(valuesFold(query, "pagination.limit"), pageLimitMax(clean)) {
+	limitMax := pageLimitMax(clean)
+	if overLimit(valuesFold(query, "pagination.limit"), limitMax) {
 		return reasonPageLimit
 	}
 	if overLimit(valuesFold(query, "pagination.offset"), pageOffsetMax) {
 		return reasonPageLimit
 	}
-	if !isBoundedPagePath(clean) &&
-		(isCountTotalTrue(valuesFold(query, "pagination.count_total")) ||
-			isCountTotalTrue(valuesFold(query, "pagination.countTotal"))) {
-		return reasonPageLimit
+	if !isBoundedPagePath(clean) {
+		if isCountTotalTrue(valuesFold(query, "pagination.count_total")) ||
+			isCountTotalTrue(valuesFold(query, "pagination.countTotal")) {
+			return reasonPageLimit
+		}
+		// Cosmos SDK defaults CountTotal=true whenever pagination.limit is 0 or
+		// omitted. Refuse missing, empty, zero, or non-exact pagination.limit on
+		// unbounded paginated list routes and any non-bounded route carrying
+		// pagination parameters.
+		if clean == txsPath {
+			for _, v := range valuesFold(query, "pagination.limit") {
+				if n, ok := parseStrictPositiveUint(v); !ok || n > uint64(limitMax) {
+					return reasonPageLimit
+				}
+			}
+		} else if isUnboundedPaginatedRESTPath(clean) || hasAnyPaginationParam(query) {
+			if hasNonExactKey(query, "pagination.limit") {
+				return reasonPageLimit
+			}
+			exactPageLimits := query["pagination.limit"]
+			if len(exactPageLimits) == 0 {
+				return reasonPageLimit
+			}
+			for _, v := range exactPageLimits {
+				if n, ok := parseStrictPositiveUint(v); !ok || n > uint64(limitMax) {
+					return reasonPageLimit
+				}
+			}
+		}
 	}
 	return allow
 }
@@ -1367,6 +1818,7 @@ var boundedGRPCWebPaths = map[string]bool{
 }
 
 var nonPaginatedGRPCWebPaths = map[string]bool{
+	"/cosmos.bank.v1beta1.query/balance":                     true,
 	"/cosmos.tx.v1beta1.service/broadcasttx":                 true,
 	"/cosmos.tx.v1beta1.service/simulate":                    true,
 	"/cosmos.tx.v1beta1.service/txdecode":                    true,
@@ -1379,6 +1831,121 @@ var nonPaginatedGRPCWebPaths = map[string]bool{
 	"/secret.compute.v1beta1.query/batchquerysecretcontract": true,
 	"/cosmwasm.wasm.v1.query/smartcontractstate":             true,
 	"/cosmwasm.wasm.v1.query/rawcontractstate":               true,
+}
+
+// unboundedPaginatedGRPCPageField maps known unbounded paginated gRPC query
+// paths (lowercased) to the protobuf field number of their PageRequest field.
+// On these paths, an omitted, empty, or zero-limit PageRequest triggers
+// Cosmos SDK CountTotal=true full-store scans and is refused.
+var unboundedPaginatedGRPCPageField = map[string]uint64{
+	"/cosmos.auth.v1beta1.query/accounts":                         1,
+	"/cosmos.bank.v1beta1.query/totalsupply":                      1,
+	"/cosmos.bank.v1beta1.query/denomsmetadata":                   1,
+	"/cosmos.bank.v1beta1.query/denomowners":                      2,
+	"/cosmos.bank.v1beta1.query/denomownersbyquery":               2,
+	"/cosmos.staking.v1beta1.query/validatordelegations":          2,
+	"/cosmos.staking.v1beta1.query/validatorunbondingdelegations": 2,
+	"/cosmos.gov.v1beta1.query/votes":                             2,
+	"/cosmos.gov.v1.query/votes":                                  2,
+	"/cosmos.gov.v1beta1.query/deposits":                          2,
+	"/cosmos.gov.v1.query/deposits":                               2,
+	"/cosmos.authz.v1beta1.query/grants":                          4,
+	"/cosmos.authz.v1beta1.query/grantergrants":                   2,
+	"/cosmos.authz.v1beta1.query/granteegrants":                   2,
+	"/cosmos.feegrant.v1beta1.query/allowances":                   2,
+	"/cosmos.feegrant.v1beta1.query/allowancesbygranter":          2,
+	"/cosmos.slashing.v1beta1.query/signinginfos":                 1,
+	"/cosmos.evidence.v1beta1.query/allevidence":                  1,
+	"/cosmos.tx.v1beta1.service/getblockwithtxs":                  2,
+	"/ibc.core.channel.v1.query/packetcommitments":                3,
+	"/ibc.core.channel.v1.query/packetacknowledgements":           3,
+	"/ibc.core.client.v1.query/consensusstates":                   2,
+	"/ibc.core.client.v1.query/consensusstateheights":             2,
+	"/cosmwasm.wasm.v1.query/allcontractstate":                    2,
+	"/cosmwasm.wasm.v1.query/contracthistory":                     2,
+	"/cosmwasm.wasm.v1.query/contractsbycode":                     2,
+	"/cosmwasm.wasm.v1.query/codes":                               1,
+}
+
+func isGRPCQueryPath(rawPath string) (string, bool) {
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(rawPath))))
+	trimmed := strings.TrimPrefix(clean, "/")
+	segs := strings.Split(trimmed, "/")
+	if len(segs) != 2 || segs[0] == "" || segs[1] == "" {
+		return "", false
+	}
+	if !strings.Contains(segs[0], ".") {
+		return "", false
+	}
+	return clean, true
+}
+
+func decodeABCIDataForMode(raw string, mode abciDataMode) ([][]byte, bool) {
+	switch mode {
+	case abciDataRPCURI:
+		b, ok := decodeRPCURIData(raw)
+		if !ok {
+			return nil, false
+		}
+		return [][]byte{b}, true
+	case abciDataJSONRPC:
+		if b, ok := decodeABCIData(raw, true); ok {
+			return [][]byte{b}, true
+		}
+		if b, ok := decodeABCIData(raw, false); ok {
+			return [][]byte{b}, true
+		}
+		return nil, false
+	default: // abciDataLCDREST
+		if b, ok := decodeABCIData(raw, false); ok {
+			return [][]byte{b}, true
+		}
+		return nil, false
+	}
+}
+
+func checkABCIQueryPagination(paths, datas []string, mode abciDataMode) Reason {
+	var grpcPaths []string
+	seen := map[string]bool{}
+	addPath := func(p string) {
+		if clean, ok := isGRPCQueryPath(p); ok && !seen[clean] {
+			seen[clean] = true
+			grpcPaths = append(grpcPaths, clean)
+		}
+	}
+	for _, p := range paths {
+		addPath(p)
+		for _, cand := range uriArgCandidates(p) {
+			addPath(cand)
+		}
+	}
+	if len(grpcPaths) == 0 {
+		return allow
+	}
+	var decoded [][]byte
+	for _, raw := range datas {
+		bs, ok := decodeABCIDataForMode(raw, mode)
+		if !ok {
+			for _, gp := range grpcPaths {
+				if !nonPaginatedGRPCWebPaths[gp] {
+					return reasonParse
+				}
+			}
+			continue
+		}
+		decoded = append(decoded, bs...)
+	}
+	if len(decoded) == 0 {
+		decoded = [][]byte{nil}
+	}
+	for _, gp := range grpcPaths {
+		for _, msg := range decoded {
+			if why := checkGRPCMessagePagination(gp, msg, true); why != allow {
+				return why
+			}
+		}
+	}
+	return allow
 }
 
 func isGRPCWebContentType(ct string) bool {
@@ -1400,6 +1967,7 @@ func checkGRPCWebPageRequest(sub []pbField, nonCanonical bool, limitMax uint64, 
 		return allow
 	}
 	hasPageField := false
+	allPageFields := true
 	for _, f := range sub {
 		switch f.num {
 		case 1:
@@ -1412,8 +1980,11 @@ func checkGRPCWebPageRequest(sub []pbField, nonCanonical bool, limitMax uint64, 
 				return allow
 			}
 			hasPageField = true
+		default:
+			allPageFields = false
 		}
 	}
+	var effectiveLimit uint64
 	for _, f := range sub {
 		switch f.num {
 		case 2:
@@ -1424,6 +1995,7 @@ func checkGRPCWebPageRequest(sub []pbField, nonCanonical bool, limitMax uint64, 
 			if f.value > limitMax {
 				return reasonPageLimit
 			}
+			effectiveLimit = f.value
 		case 4:
 			if f.value != 0 && !allowCountTotal {
 				return reasonPageLimit
@@ -1432,6 +2004,223 @@ func checkGRPCWebPageRequest(sub []pbField, nonCanonical bool, limitMax uint64, 
 	}
 	if nonCanonical && hasPageField {
 		return reasonParse
+	}
+	if !allowCountTotal && hasPageField && allPageFields && effectiveLimit == 0 {
+		return reasonPageLimit
+	}
+	return allow
+}
+
+// checkGRPCMessagePagination validates pagination and search bounds on a
+// decoded protobuf request for a gRPC query/service path (used by both
+// gRPC-Web on LCD and abci_query across RPC, LCD REST, and WebSocket).
+func checkGRPCMessagePagination(clean string, m []byte, skipParseOnNonPaginated bool) Reason {
+	if skipParseOnNonPaginated && nonPaginatedGRPCWebPaths[clean] {
+		return allow
+	}
+	fields, ok := pbFields(m)
+	if !ok {
+		return reasonParse
+	}
+	if clean == grpcWebABCIQuery {
+		var innerPaths []string
+		var innerDatas [][]byte
+		for _, f := range fields {
+			if f.num == 2 && f.wire == 2 {
+				p := string(f.bytes)
+				if isBlockedABCIPath(p) {
+					return reasonSubspace
+				}
+				innerPaths = append(innerPaths, p)
+			}
+			if f.num == 1 && f.wire == 2 {
+				innerDatas = append(innerDatas, f.bytes)
+			}
+		}
+		if len(innerDatas) == 0 {
+			innerDatas = [][]byte{nil}
+		}
+		for _, p := range innerPaths {
+			if innerClean, isGRPC := isGRPCQueryPath(p); isGRPC && innerClean != grpcWebABCIQuery {
+				for _, d := range innerDatas {
+					if why := checkGRPCMessagePagination(innerClean, d, true); why != allow {
+						return why
+					}
+				}
+			}
+		}
+		return allow
+	}
+	if clean == grpcWebTxsEvent {
+		var queryClauses []string
+		var eventClauses []string
+		var pages []uint64
+		var maxLimit uint64
+		sawZeroLimit := false
+		for _, f := range fields {
+			switch {
+			case f.num == 1 && f.wire == 2:
+				q := string(f.bytes)
+				if strings.TrimSpace(q) != "" {
+					eventClauses = append(eventClauses, q)
+				}
+			case f.num == 6 && f.wire == 2:
+				q := string(f.bytes)
+				if strings.TrimSpace(q) != "" {
+					queryClauses = append(queryClauses, q)
+				}
+			case f.num == 4 && f.wire == 0:
+				pages = append(pages, f.value)
+			case f.num == 5 && f.wire == 0:
+				if f.value > txsPageLimitMax {
+					return reasonPageLimit
+				}
+				if f.value == 0 {
+					sawZeroLimit = true
+				} else if f.value > maxLimit {
+					maxLimit = f.value
+				}
+			case f.num == 2 && f.wire == 2:
+				sub, ok := pbFields(f.bytes)
+				if !ok {
+					return reasonParse
+				}
+				for _, s := range sub {
+					switch {
+					case s.num == 2 && s.wire == 0 && s.value > pageOffsetMax:
+						return reasonPageLimit
+					case s.num == 3 && s.wire == 0 && s.value > txsPageLimitMax:
+						return reasonPageLimit
+					case s.num == 4 && s.wire == 0 && s.value != 0:
+						return reasonPageLimit
+					}
+				}
+			}
+		}
+		if len(queryClauses) == 0 && len(eventClauses) == 0 {
+			return reasonUnbounded
+		}
+		for _, q := range queryClauses {
+			if !isBoundedSearchClauses("tx", []string{q}) {
+				return reasonUnbounded
+			}
+		}
+		if len(eventClauses) > 0 && !isBoundedSearchClauses("tx", eventClauses) {
+			return reasonUnbounded
+		}
+		if len(pages) > 0 {
+			effectiveLimit := maxLimit
+			if effectiveLimit == 0 || sawZeroLimit {
+				effectiveLimit = uint64(txsPageLimitMax)
+			}
+			for _, pg := range pages {
+				if pageExceedsOffset(pg, effectiveLimit) {
+					return reasonPageLimit
+				}
+			}
+		}
+		return allow
+	}
+	if nonPaginatedGRPCWebPaths[clean] {
+		return allow
+	}
+
+	limitMax := uint64(lcdPageLimitMax)
+	allowCountTotal := false
+	if boundedGRPCWebPaths[clean] {
+		limitMax = uint64(boundedPageMax)
+		allowCountTotal = true
+	}
+
+	if reqField, isUnboundedList := unboundedPaginatedGRPCPageField[clean]; isUnboundedList {
+		requirePage := true
+		if clean == grpcWebPacketAcks {
+			for _, f := range fields {
+				if f.num == 4 && (f.wire == 0 || (f.wire == 2 && len(f.bytes) > 0)) {
+					requirePage = false
+					break
+				}
+			}
+		}
+		pageFound := false
+		anyNonCanonical := false
+		var effectiveLimit uint64
+		for _, f := range fields {
+			if f.num != reqField {
+				continue
+			}
+			if f.wire != 2 {
+				return reasonParse
+			}
+			pageFound = true
+			sub, nonCanonical, ok := pbFieldsCompat(f.bytes)
+			if !ok {
+				return reasonParse
+			}
+			if nonCanonical {
+				anyNonCanonical = true
+			}
+			for _, s := range sub {
+				switch s.num {
+				case 1:
+					if s.wire != 2 {
+						return reasonParse
+					}
+				case 2:
+					if s.wire != 0 {
+						return reasonParse
+					}
+					if s.value > pageOffsetMax {
+						return reasonPageLimit
+					}
+				case 3:
+					if s.wire != 0 {
+						return reasonParse
+					}
+					if s.value > limitMax {
+						return reasonPageLimit
+					}
+					effectiveLimit = s.value
+				case 4:
+					if s.wire != 0 {
+						return reasonParse
+					}
+					if s.value != 0 {
+						return reasonPageLimit
+					}
+				case 5:
+					if s.wire != 0 {
+						return reasonParse
+					}
+				}
+			}
+		}
+		if anyNonCanonical {
+			return reasonParse
+		}
+		if requirePage && (!pageFound || effectiveLimit == 0) {
+			return reasonPageLimit
+		}
+		if pageFound && effectiveLimit == 0 {
+			return reasonPageLimit
+		}
+		return allow
+	}
+
+	for _, f := range fields {
+		if f.wire != 2 || len(f.bytes) == 0 {
+			continue
+		}
+		if clean == grpcWebPacketAcks && f.num == 4 {
+			continue
+		}
+		sub, nonCanonical, ok := pbFieldsCompat(f.bytes)
+		if !ok {
+			continue
+		}
+		if why := checkGRPCWebPageRequest(sub, nonCanonical, limitMax, allowCountTotal); why != allow {
+			return why
+		}
 	}
 	return allow
 }
@@ -1449,102 +2238,9 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 	if len(msgs) == 0 {
 		msgs = [][]byte{nil}
 	}
-	limitMax := uint64(lcdPageLimitMax)
-	allowCountTotal := false
-	if boundedGRPCWebPaths[clean] {
-		limitMax = uint64(boundedPageMax)
-		allowCountTotal = true
-	}
 	for _, m := range msgs {
-		fields, ok := pbFields(m)
-		if !ok {
-			return reasonParse
-		}
-		if clean == grpcWebABCIQuery {
-			for _, f := range fields {
-				if f.num == 2 && f.wire == 2 && isBlockedABCIPath(string(f.bytes)) {
-					return reasonSubspace
-				}
-			}
-			continue
-		}
-		if clean == grpcWebTxsEvent {
-			bounded := false
-			var pages []uint64
-			var maxLimit uint64
-			sawZeroLimit := false
-			for _, f := range fields {
-				switch {
-				case (f.num == 1 || f.num == 6) && f.wire == 2:
-					q := string(f.bytes)
-					if strings.TrimSpace(q) == "" {
-						continue
-					}
-					bounded = true
-					if isUnboundedSearch(q) {
-						return reasonUnbounded
-					}
-				case f.num == 4 && f.wire == 0:
-					pages = append(pages, f.value)
-				case f.num == 5 && f.wire == 0:
-					if f.value > txsPageLimitMax {
-						return reasonPageLimit
-					}
-					if f.value == 0 {
-						sawZeroLimit = true
-					} else if f.value > maxLimit {
-						maxLimit = f.value
-					}
-				case f.num == 2 && f.wire == 2:
-					sub, ok := pbFields(f.bytes)
-					if !ok {
-						return reasonParse
-					}
-					for _, s := range sub {
-						switch {
-						case s.num == 2 && s.wire == 0 && s.value > pageOffsetMax:
-							return reasonPageLimit
-						case s.num == 3 && s.wire == 0 && s.value > txsPageLimitMax:
-							return reasonPageLimit
-						case s.num == 4 && s.wire == 0 && s.value != 0:
-							return reasonPageLimit
-						}
-					}
-				}
-			}
-			if !bounded {
-				return reasonUnbounded
-			}
-			if len(pages) > 0 {
-				effectiveLimit := maxLimit
-				if effectiveLimit == 0 || sawZeroLimit {
-					effectiveLimit = uint64(txsPageLimitMax)
-				}
-				for _, pg := range pages {
-					if pageExceedsOffset(pg, effectiveLimit) {
-						return reasonPageLimit
-					}
-				}
-			}
-			continue
-		}
-		if nonPaginatedGRPCWebPaths[clean] {
-			continue
-		}
-		for _, f := range fields {
-			if f.wire != 2 || len(f.bytes) == 0 {
-				continue
-			}
-			if clean == grpcWebPacketAcks && f.num == 4 {
-				continue
-			}
-			sub, nonCanonical, ok := pbFieldsCompat(f.bytes)
-			if !ok {
-				continue
-			}
-			if why := checkGRPCWebPageRequest(sub, nonCanonical, limitMax, allowCountTotal); why != allow {
-				return why
-			}
+		if why := checkGRPCMessagePagination(clean, m, false); why != allow {
+			return why
 		}
 	}
 	return allow
@@ -1609,7 +2305,7 @@ func CheckRPC(withBody bool, method, uri, contentType string, body []byte) (Reas
 			if v.Reason != allow {
 				return v.Reason, &v
 			}
-			if v.HasABCIQuery {
+			if v.HasABCIQuery || v.HasSearch {
 				jsonVerdict = &v
 			}
 		}
@@ -1664,7 +2360,7 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	}
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	for _, raw := range dataRaws {
-		b, ok := decodeABCIData(raw, true)
+		b, ok := decodeRPCURIData(raw)
 		if !ok {
 			return true, true, true, nil
 		}
@@ -1811,4 +2507,23 @@ func CheckLCD(withBody bool, method, uri, contentType string, body []byte) Reaso
 		return CheckGRPCWeb(rawPath, contentType, body)
 	}
 	return allow
+}
+
+// isGatedLCDListOrSearch reports whether an LCD request targets a paginated
+// unbounded list route or transaction search route that must pass through the
+// LCD concurrency gate.
+func isGatedLCDListOrSearch(method, rawPath, contentType string) bool {
+	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	if clean == grpcWebTxsEvent {
+		return true
+	}
+	if isGRPCWebContentType(contentType) && unboundedPaginatedGRPCPageField[clean] > 0 {
+		return true
+	}
+	if method == http.MethodGet || method == http.MethodHead {
+		if clean == txsPath || isUnboundedPaginatedRESTPath(clean) {
+			return true
+		}
+	}
+	return false
 }

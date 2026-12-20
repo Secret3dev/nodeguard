@@ -481,6 +481,7 @@ type wsABCIWireReq struct {
 type wsPendingABCI struct {
 	release     func()
 	timer       *time.Timer
+	deadline    time.Time
 	nonce       string
 	quotedNonce []byte
 	origID      json.RawMessage
@@ -511,7 +512,9 @@ type wsSession struct {
 	expiredNonces   map[string]json.RawMessage
 	expiredOrder    []string
 	stop            chan struct{}
-	closeOnce       sync.Once
+	closeClientOnce sync.Once
+	closeUpOnce     sync.Once
+	clientClosed    atomic.Bool
 	failOnce        sync.Once
 	fragmentWait    func()
 	lastActivity    atomic.Int64
@@ -549,14 +552,25 @@ func (l *clientWriteLock) state() (hold, waiting int) {
 	return l.hold, l.waiting
 }
 
-func (s *wsSession) closeBoth() {
-	s.closeOnce.Do(func() {
+func (s *wsSession) closeClient() {
+	s.closeClientOnce.Do(func() {
+		s.clientClosed.Store(true)
 		if s.stop != nil {
 			close(s.stop)
 		}
 		s.client.Close()
+	})
+}
+
+func (s *wsSession) closeUp() {
+	s.closeUpOnce.Do(func() {
 		s.up.Close()
 	})
+}
+
+func (s *wsSession) closeBoth() {
+	s.closeClient()
+	s.closeUp()
 }
 
 func (s *wsSession) refreshActivity() {
@@ -896,74 +910,78 @@ func hasReservedWSNonceID(ids []json.RawMessage) bool {
 	return false
 }
 
-// parseCanonicalWSABCI parses a single JSON-RPC abci_query object, rejecting
-// duplicate case-insensitive top-level keys, unknown top-level keys, and any
-// ID that is not a JSON string or number (or uses the reserved nonce prefix).
-func parseCanonicalWSABCI(msg []byte) (origID json.RawMessage, jsonrpcVer string, params json.RawMessage, ok bool) {
+// parseCanonicalWSGatedRPC parses a single JSON-RPC abci_query, tx_search, or
+// block_search object, rejecting duplicate case-insensitive top-level keys,
+// unknown top-level keys, and any ID that is not a JSON string or number (or
+// uses the reserved nonce prefix).
+func parseCanonicalWSGatedRPC(msg []byte) (origID json.RawMessage, jsonrpcVer, method string, params json.RawMessage, ok bool) {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(msg)))
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, "", nil, false
+		return nil, "", "", nil, false
 	}
 	if d, isDelim := tok.(json.Delim); !isDelim || d != '{' {
-		return nil, "", nil, false
+		return nil, "", "", nil, false
 	}
 	seen := map[string]bool{}
 	jsonrpcVer = "2.0"
-	hasMethod := false
 	for dec.More() {
 		kt, err := dec.Token()
 		if err != nil {
-			return nil, "", nil, false
+			return nil, "", "", nil, false
 		}
 		key, isStr := kt.(string)
 		if !isStr {
-			return nil, "", nil, false
+			return nil, "", "", nil, false
 		}
 		lk := strings.ToLower(strings.TrimSpace(key))
 		if seen[lk] {
-			return nil, "", nil, false
+			return nil, "", "", nil, false
 		}
 		seen[lk] = true
 		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
-			return nil, "", nil, false
+			return nil, "", "", nil, false
 		}
 		switch lk {
 		case "jsonrpc":
 			var ver string
 			if json.Unmarshal(val, &ver) != nil {
-				return nil, "", nil, false
+				return nil, "", "", nil, false
 			}
 			jsonrpcVer = ver
 		case "id":
 			if !isValidWSABCIID(val) {
-				return nil, "", nil, false
+				return nil, "", "", nil, false
 			}
 			origID = append(json.RawMessage(nil), bytes.TrimSpace(val)...)
 		case "method":
 			var m string
-			if json.Unmarshal(val, &m) != nil || strings.ToLower(strings.TrimSpace(m)) != "abci_query" {
-				return nil, "", nil, false
+			if json.Unmarshal(val, &m) != nil {
+				return nil, "", "", nil, false
 			}
-			hasMethod = true
+			lm := strings.ToLower(strings.TrimSpace(m))
+			if lm != "abci_query" && lm != "tx_search" && lm != "block_search" {
+				return nil, "", "", nil, false
+			}
+			method = lm
 		case "params":
 			params = append(json.RawMessage(nil), bytes.TrimSpace(val)...)
 		default:
-			return nil, "", nil, false
+			return nil, "", "", nil, false
 		}
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return nil, "", nil, false
+		return nil, "", "", nil, false
 	}
 	if d, isDelim := endTok.(json.Delim); !isDelim || d != '}' || dec.More() {
-		return nil, "", nil, false
+		return nil, "", "", nil, false
 	}
-	if !hasMethod || len(origID) == 0 {
-		return nil, "", nil, false
+	if method == "" || len(origID) == 0 {
+		return nil, "", "", nil, false
 	}
-	return origID, jsonrpcVer, params, true
+	return origID, jsonrpcVer, method, params, true
 }
 
 func (s *wsSession) getPendingABCI() *wsPendingABCI {
@@ -1028,6 +1046,9 @@ func (s *wsSession) expirePendingABCI(target *wsPendingABCI) {
 	s.abciMu.Unlock()
 	if p.release != nil {
 		p.release()
+	}
+	if s.clientClosed.Load() {
+		s.closeUp()
 	}
 }
 
@@ -1125,10 +1146,17 @@ func (s *wsSession) run() {
 		s.closeBoth()
 	}()
 	s.clientToNode()
-	s.closeBoth()
-	<-done
+	s.closeClient()
 	<-pingDone
-	s.releasePendingABCI(nil)
+	if !s.hasPendingABCI() {
+		s.closeUp()
+		<-done
+		s.releasePendingABCI(nil)
+		return
+	}
+	// A gated backend call is still in flight after client disconnect: leave
+	// nodeToClient draining s.up until either the matching reply arrives or
+	// the backend timeout expires and releases the gate slot.
 }
 
 func (s *wsSession) pingLoop() {
@@ -1152,6 +1180,37 @@ func (s *wsSession) pingLoop() {
 	}
 }
 
+// copyUpToClientOrDrain reads exactly n bytes from upstream r, writing them to
+// client w while writes succeed. If a client write fails, it finishes draining
+// the remaining bytes from r into io.Discard so the upstream WebSocket frame
+// stream stays aligned and reports clientWriteFailed=true with upErr=nil.
+func copyUpToClientOrDrain(w io.Writer, r io.Reader, n int64) (clientWriteFailed bool, upErr error) {
+	var buf [32 << 10]byte
+	rem := n
+	for rem > 0 {
+		chunk := int64(len(buf))
+		if rem < chunk {
+			chunk = rem
+		}
+		nr, rerr := r.Read(buf[:chunk])
+		if nr > 0 {
+			rem -= int64(nr)
+			if !clientWriteFailed {
+				if _, werr := w.Write(buf[:nr]); werr != nil {
+					clientWriteFailed = true
+				}
+			}
+		}
+		if rerr != nil {
+			if rem == 0 && rerr == io.EOF {
+				return clientWriteFailed, nil
+			}
+			return clientWriteFailed, rerr
+		}
+	}
+	return clientWriteFailed, nil
+}
+
 func (s *wsSession) nodeToClient() {
 	held := false
 	inFragment := false
@@ -1163,9 +1222,18 @@ func (s *wsSession) nodeToClient() {
 		if held {
 			s.clientMu.Unlock()
 		}
+		if !s.clientClosed.Load() {
+			s.releasePendingABCI(nil)
+		}
 	}()
 	for {
-		if dl := s.nextReadDeadline(time.Now()); !dl.IsZero() {
+		if s.clientClosed.Load() {
+			p := s.getPendingABCI()
+			if p == nil {
+				return
+			}
+			_ = s.up.SetReadDeadline(p.deadline.Add(time.Second))
+		} else if dl := s.nextReadDeadline(time.Now()); !dl.IsZero() {
 			_ = s.up.SetReadDeadline(dl)
 		}
 		f, err := readFrameHeader(s.upR)
@@ -1177,6 +1245,12 @@ func (s *wsSession) nodeToClient() {
 			}
 		}
 		if err != nil {
+			if s.clientClosed.Load() {
+				if p := s.getPendingABCI(); isTimeoutErr(err) && p != nil && time.Now().Before(p.deadline) {
+					continue
+				}
+				return
+			}
 			if isTimeoutErr(err) {
 				if s.appIdleExpired() {
 					if held {
@@ -1184,9 +1258,17 @@ func (s *wsSession) nodeToClient() {
 						held = false
 					}
 					s.failClient(closePolicyViolation, "idle timeout")
+					if s.hasPendingABCI() {
+						s.closeClient()
+						continue
+					}
 					return
 				}
 				if s.recentlyActive() {
+					continue
+				}
+				if s.hasPendingABCI() {
+					s.closeClient()
 					continue
 				}
 			}
@@ -1196,25 +1278,45 @@ func (s *wsSession) nodeToClient() {
 			return
 		}
 
-		// When an abci_query is pending, buffer data messages up to maxWSMessage
-		// so we can restore the client's original JSON-RPC ID and release the
-		// slot on exact nonce match. Control frames still pass through cleanly.
+		// When an abci_query or search is pending, buffer data messages up to
+		// maxWSMessage so we can restore the client's original JSON-RPC ID and
+		// release the slot on exact nonce match. Control frames still pass
+		// through cleanly.
 		if isControl(f.opcode) {
+			if s.clientClosed.Load() {
+				if _, err = io.CopyN(io.Discard, s.upR, int64(f.length)); err != nil {
+					return
+				}
+				continue
+			}
 			if !held {
 				s.clientMu.Lock()
 				held = true
 			}
 			_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			_, err = s.client.Write(f.header)
-			if err == nil {
-				_, err = io.CopyN(s.client, s.upR, int64(f.length))
+			var clientWriteFailed bool
+			var upErr error
+			if _, werr := s.client.Write(f.header); werr != nil {
+				clientWriteFailed = true
+				_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length))
+			} else {
+				clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length))
 			}
-			if err != nil {
-				return
-			}
-			if !inFragment {
+			if clientWriteFailed {
+				s.closeClient()
+				if held {
+					s.clientMu.Unlock()
+					held = false
+				}
+			} else if !inFragment {
 				s.clientMu.Unlock()
 				held = false
+			}
+			if upErr != nil {
+				return
+			}
+			if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+				return
 			}
 			continue
 		}
@@ -1235,13 +1337,23 @@ func (s *wsSession) nodeToClient() {
 					buffering = false
 					out := s.processNodeReply(replyBuf.Bytes())
 					replyBuf.Reset()
+					if s.clientClosed.Load() {
+						if !s.hasPendingABCI() {
+							return
+						}
+						continue
+					}
 					if err = s.writeClient(encodeFrame(replyOp, out, false)); err != nil {
+						s.closeClient()
+						if s.hasPendingABCI() {
+							continue
+						}
 						return
 					}
 					continue
 				}
-				// Oversized (> maxWSMessage) single or initial frame while an
-				// abci_query is pending or expired: inspect prefix and restore
+				// Oversized (> maxWSMessage) single or initial frame while a
+				// gated call is pending or expired: inspect prefix and restore
 				// original ID / release active slot ONLY on exact nonce match.
 				headLen := uint64(4096)
 				if f.length < headLen {
@@ -1258,29 +1370,67 @@ func (s *wsSession) nodeToClient() {
 					hdr = encodeFrameHeader(f.fin, f.opcode, newLen)
 					oversizedPending = matchedActive
 				}
+				if s.clientClosed.Load() {
+					if _, err = io.CopyN(io.Discard, s.upR, int64(f.length-headLen)); err != nil {
+						return
+					}
+					if !f.fin {
+						inFragment = true
+						continue
+					}
+					if oversizedPending != nil {
+						s.releasePendingABCI(oversizedPending)
+						oversizedPending = nil
+					}
+					if !s.hasPendingABCI() {
+						return
+					}
+					continue
+				}
 				if !held {
 					s.clientMu.Lock()
 					held = true
 				}
 				_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-				if _, err = s.client.Write(hdr); err == nil {
-					_, err = s.client.Write(head)
+				var clientWriteFailed bool
+				var upErr error
+				if _, werr := s.client.Write(hdr); werr != nil {
+					clientWriteFailed = true
+				} else if _, werr = s.client.Write(head); werr != nil {
+					clientWriteFailed = true
 				}
-				if err == nil {
-					_, err = io.CopyN(s.client, s.upR, int64(f.length-headLen))
+				if clientWriteFailed {
+					_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length-headLen))
+				} else {
+					clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length-headLen))
 				}
-				if err != nil {
+				if clientWriteFailed {
+					s.closeClient()
+					if held {
+						s.clientMu.Unlock()
+						held = false
+					}
+				}
+				if upErr != nil {
 					return
 				}
 				if !f.fin {
 					inFragment = true
+					if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+						return
+					}
 					continue
 				}
-				s.clientMu.Unlock()
-				held = false
+				if held {
+					s.clientMu.Unlock()
+					held = false
+				}
 				if oversizedPending != nil {
 					s.releasePendingABCI(oversizedPending)
 					oversizedPending = nil
+				}
+				if clientWriteFailed && !s.hasPendingABCI() {
+					return
 				}
 				continue
 			}
@@ -1298,7 +1448,17 @@ func (s *wsSession) nodeToClient() {
 				buffering = false
 				out := s.processNodeReply(replyBuf.Bytes())
 				replyBuf.Reset()
+				if s.clientClosed.Load() {
+					if !s.hasPendingABCI() {
+						return
+					}
+					continue
+				}
 				if err = s.writeClient(encodeFrame(replyOp, out, false)); err != nil {
+					s.closeClient()
+					if s.hasPendingABCI() {
+						continue
+					}
 					return
 				}
 				continue
@@ -1311,22 +1471,83 @@ func (s *wsSession) nodeToClient() {
 				oversizedPending = matchedActive
 			}
 			buffering = false
+			if s.clientClosed.Load() {
+				replyBuf.Reset()
+				if _, err = io.CopyN(io.Discard, s.upR, int64(f.length)); err != nil {
+					return
+				}
+				if !f.fin {
+					inFragment = true
+					continue
+				}
+				inFragment = false
+				if oversizedPending != nil {
+					s.releasePendingABCI(oversizedPending)
+					oversizedPending = nil
+				}
+				if !s.hasPendingABCI() {
+					return
+				}
+				continue
+			}
 			if !held {
 				s.clientMu.Lock()
 				held = true
 			}
 			_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			if _, err = s.client.Write(encodeFrameHeader(false, replyOp, uint64(len(prefix)))); err == nil {
-				_, err = s.client.Write(prefix)
+			var clientWriteFailed bool
+			var upErr error
+			if _, werr := s.client.Write(encodeFrameHeader(false, replyOp, uint64(len(prefix)))); werr != nil {
+				clientWriteFailed = true
+			} else if _, werr = s.client.Write(prefix); werr != nil {
+				clientWriteFailed = true
 			}
 			replyBuf.Reset()
-			if err == nil {
-				_, err = s.client.Write(f.header)
+			if !clientWriteFailed {
+				if _, werr := s.client.Write(f.header); werr != nil {
+					clientWriteFailed = true
+				}
 			}
-			if err == nil {
-				_, err = io.CopyN(s.client, s.upR, int64(f.length))
+			if clientWriteFailed {
+				_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length))
+			} else {
+				clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length))
 			}
-			if err != nil {
+			if clientWriteFailed {
+				s.closeClient()
+				if held {
+					s.clientMu.Unlock()
+					held = false
+				}
+			}
+			if upErr != nil {
+				return
+			}
+			if !f.fin {
+				inFragment = true
+				if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+					return
+				}
+				continue
+			}
+			inFragment = false
+			if held {
+				s.clientMu.Unlock()
+				held = false
+			}
+			if oversizedPending != nil {
+				s.releasePendingABCI(oversizedPending)
+				oversizedPending = nil
+			}
+			if clientWriteFailed && !s.hasPendingABCI() {
+				return
+			}
+			continue
+		}
+
+		// Fast path: no pending gated call (or streaming remainder of oversized message).
+		if s.clientClosed.Load() {
+			if _, err = io.CopyN(io.Discard, s.upR, int64(f.length)); err != nil {
 				return
 			}
 			if !f.fin {
@@ -1334,41 +1555,59 @@ func (s *wsSession) nodeToClient() {
 				continue
 			}
 			inFragment = false
-			s.clientMu.Unlock()
-			held = false
 			if oversizedPending != nil {
 				s.releasePendingABCI(oversizedPending)
 				oversizedPending = nil
 			}
+			if !s.hasPendingABCI() {
+				return
+			}
 			continue
 		}
-
-		// Fast path: no pending abci_query (or streaming remainder of oversized message).
 		if !held {
 			s.clientMu.Lock()
 			held = true
 		}
 		_ = s.client.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		_, err = s.client.Write(f.header)
-		if err == nil {
-			_, err = io.CopyN(s.client, s.upR, int64(f.length))
+		var clientWriteFailed bool
+		var upErr error
+		if _, werr := s.client.Write(f.header); werr != nil {
+			clientWriteFailed = true
+			_, upErr = io.CopyN(io.Discard, s.upR, int64(f.length))
+		} else {
+			clientWriteFailed, upErr = copyUpToClientOrDrain(s.client, s.upR, int64(f.length))
 		}
-		if err != nil {
+		if clientWriteFailed {
+			s.closeClient()
+			if held {
+				s.clientMu.Unlock()
+				held = false
+			}
+		}
+		if upErr != nil {
 			return
 		}
 		if !f.fin {
 			inFragment = true
-			if s.fragmentWait != nil {
+			if clientWriteFailed && !s.hasPendingABCI() && oversizedPending == nil {
+				return
+			}
+			if !clientWriteFailed && s.fragmentWait != nil {
 				s.fragmentWait()
 			}
 			continue
 		}
 		inFragment = false
-		s.clientMu.Unlock()
-		held = false
+		if held {
+			s.clientMu.Unlock()
+			held = false
+		}
 		if oversizedPending != nil {
 			s.releasePendingABCI(oversizedPending)
 			oversizedPending = nil
+		}
+		if clientWriteFailed && !s.hasPendingABCI() {
+			return
 		}
 	}
 }
@@ -1392,7 +1631,9 @@ func (s *wsSession) writeNode(frame []byte) error {
 func (s *wsSession) failClient(code int, reason string) {
 	s.failOnce.Do(func() {
 		_ = s.writeClient(encodeFrame(opClose, closePayload(code, reason), false))
-		_ = s.writeNode(encodeFrame(opClose, closePayload(code, reason), true))
+		if !s.hasPendingABCI() {
+			_ = s.writeNode(encodeFrame(opClose, closePayload(code, reason), true))
+		}
 	})
 }
 
@@ -1470,6 +1711,11 @@ func (s *wsSession) clientToNode() {
 			if closed {
 				continue
 			}
+			if f.opcode == opClose && s.hasPendingABCI() {
+				// Do not close upstream while a gated call is still running;
+				// return so run() keeps draining upstream until reply/timeout.
+				return
+			}
 			if err := s.writeNode(encodeFrame(f.opcode, payload, true)); err != nil {
 				return
 			}
@@ -1499,7 +1745,7 @@ func (s *wsSession) clientToNode() {
 		if v.Reason == allow && hasReservedWSNonceID(v.IDs) {
 			v.Reason = reasonParse
 		}
-		if v.Reason == allow && v.HasABCIQuery && (v.Batch || v.TotalReqs != 1 || v.HasSubOp) {
+		if v.Reason == allow && (v.HasABCIQuery || v.HasSearch) && (v.Batch || v.TotalReqs != 1 || v.HasSubOp) {
 			v.Reason = reasonParse
 		}
 		if v.Reason == allow && v.HasSubOp && (v.Batch || v.TotalReqs != 1) {
@@ -1525,7 +1771,7 @@ func (s *wsSession) clientToNode() {
 		}
 		var pending *wsPendingABCI
 		forwardMsg := msg
-		if v.HasABCIQuery && s.ps != nil && s.backendKey != "" {
+		if (v.HasABCIQuery || v.HasSearch) && s.ps != nil && s.backendKey != "" {
 			if v.Batch || len(v.IDs) != 1 {
 				v.Reason = reasonParse
 				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
@@ -1534,7 +1780,7 @@ func (s *wsSession) clientToNode() {
 				msg = nil
 				continue
 			}
-			origID, jsonrpcVer, params, ok := parseCanonicalWSABCI(msg)
+			origID, jsonrpcVer, rpcMethod, params, ok := parseCanonicalWSGatedRPC(msg)
 			if !ok {
 				v.Reason = reasonParse
 				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
@@ -1562,7 +1808,7 @@ func (s *wsSession) clientToNode() {
 			rewritten, err := json.Marshal(wsABCIWireReq{
 				JSONRPC: jsonrpcVer,
 				ID:      nonce,
-				Method:  "abci_query",
+				Method:  rpcMethod,
 				Params:  params,
 			})
 			if err != nil {
@@ -1628,8 +1874,10 @@ func (s *wsSession) clientToNode() {
 			}
 			quotedNonce := []byte(strconv.Quote(nonce))
 			forwardMsg = rewritten
+			timeout := s.ps.abciGate.backendTimeout()
 			var relOnce sync.Once
 			pending = &wsPendingABCI{
+				deadline:    time.Now().Add(timeout),
 				nonce:       nonce,
 				quotedNonce: quotedNonce,
 				origID:      origID,
@@ -1643,7 +1891,12 @@ func (s *wsSession) clientToNode() {
 				},
 			}
 			s.abciMu.Lock()
-			pending.timer = time.AfterFunc(s.ps.abciGate.backendTimeout(), func() {
+			if s.clientClosed.Load() {
+				s.abciMu.Unlock()
+				pending.release()
+				return
+			}
+			pending.timer = time.AfterFunc(timeout, func() {
 				s.expirePendingABCI(pending)
 			})
 			s.abciActive = pending

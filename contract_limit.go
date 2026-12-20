@@ -138,18 +138,36 @@ func extractContractFromProtobuf(data []byte) (string, bool) {
 	return "", true
 }
 
-// decodeABCIData decodes an abci_query data argument (hex for CometBFT RPC,
-// base64 or 0x-hex for Cosmos REST).
-func decodeABCIData(raw string, preferHex bool) ([]byte, bool) {
+// decodeRPCURIData decodes a CometBFT HTTP URI abci_query data parameter:
+// empty returns nil, double-quoted strings ("...") are JSON-unquoted to their
+// canonical UTF-8/byte string (NOT hex), and 0x-prefixed strings decode as hex.
+// Any other unquoted or malformed format returns ok=false.
+func decodeRPCURIData(raw string) ([]byte, bool) {
 	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, true
+	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		var unquoted string
-		if json.Unmarshal([]byte(s), &unquoted) == nil {
-			s = strings.TrimSpace(unquoted)
-		} else {
-			s = strings.TrimSpace(s[1 : len(s)-1])
+		if err := json.Unmarshal([]byte(s), &unquoted); err != nil {
+			return nil, false
 		}
+		return []byte(unquoted), true
 	}
+	if len(s) >= 2 && (strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) {
+		b, err := hex.DecodeString(s[2:])
+		if err != nil {
+			return nil, false
+		}
+		return b, true
+	}
+	return nil, false
+}
+
+// decodeABCIData decodes an abci_query data argument for JSON-RPC (preferHex=true)
+// or Cosmos REST (preferHex=false, base64 or 0x-hex).
+func decodeABCIData(raw string, preferHex bool) ([]byte, bool) {
+	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, true
 	}
