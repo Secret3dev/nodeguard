@@ -956,7 +956,7 @@ func TestDotSegmentsDialOnlyRetryAndHopByHop(t *testing.T) {
 		t.Fatalf("dot-segment paths reached backend %d times", upHits.Load())
 	}
 
-	// B. proxyToBackend retries ONLY on dial error, never on mid-response drop after accept.
+	// B. proxyToBackendWithRelease retries ONLY on dial error, never on mid-response drop after accept.
 	var b1Hits, b2Hits atomic.Int64
 	b1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
@@ -990,7 +990,7 @@ func TestDotSegmentsDialOnlyRetryAndHopByHop(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_commit"}`))
-	gRetry.proxyToBackend(rec, req, []byte(`{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_commit"}`), []*url.URL{u1, u2}, "rpc")
+	gRetry.proxyToBackendWithRelease(rec, req, &boundedBody{data: []byte(`{"jsonrpc":"2.0","id":1,"method":"broadcast_tx_commit"}`)}, []*url.URL{u1, u2}, "rpc")
 	if b1Hits.Load() != 1 || b2Hits.Load() != 0 {
 		t.Fatalf("non-dial error retried: b1=%d b2=%d, want 1/0", b1Hits.Load(), b2Hits.Load())
 	}
@@ -1009,7 +1009,7 @@ func TestDotSegmentsDialOnlyRetryAndHopByHop(t *testing.T) {
 
 	rec2 := httptest.NewRecorder()
 	req2 := httptest.NewRequest(http.MethodGet, "/status", nil)
-	gRetry.proxyToBackend(rec2, req2, nil, []*url.URL{uDead, u2}, "rpc")
+	gRetry.proxyToBackendWithRelease(rec2, req2, &boundedBody{}, []*url.URL{uDead, u2}, "rpc")
 	if b2Hits.Load() != 1 || rec2.Code != http.StatusOK {
 		t.Fatalf("dial error did not failover to b2: b2Hits=%d status=%d", b2Hits.Load(), rec2.Code)
 	}

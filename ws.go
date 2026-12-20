@@ -58,7 +58,6 @@ type wsFrame struct {
 }
 
 var errWSProtocol = errors.New("websocket protocol error")
-var errWSTooBig = errors.New("websocket message too big")
 
 func readFrameHeader(r io.Reader) (wsFrame, error) {
 	var f wsFrame
