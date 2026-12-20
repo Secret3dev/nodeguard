@@ -8,6 +8,7 @@ import (
 	"container/list"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/url"
 	"path"
 	"strings"
@@ -138,16 +139,20 @@ func extractContractFromProtobuf(data []byte) (string, bool) {
 }
 
 // decodeRPCURIData decodes a CometBFT HTTP URI abci_query data parameter:
-// empty returns nil, double-quoted strings ("...") decode as raw UTF-8/byte
-// strings (NOT hex), and 0x-prefixed strings decode as hex. Any other unquoted
-// or malformed format returns ok=false.
+// empty returns nil, double-quoted strings ("...") are JSON-unquoted to their
+// canonical UTF-8/byte string (NOT hex), and 0x-prefixed strings decode as hex.
+// Any other unquoted or malformed format returns ok=false.
 func decodeRPCURIData(raw string) ([]byte, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, true
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return []byte(s[1 : len(s)-1]), true
+		var unquoted string
+		if err := json.Unmarshal([]byte(s), &unquoted); err != nil {
+			return nil, false
+		}
+		return []byte(unquoted), true
 	}
 	if len(s) >= 2 && (strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X")) {
 		b, err := hex.DecodeString(s[2:])

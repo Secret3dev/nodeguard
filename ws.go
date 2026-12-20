@@ -1255,9 +1255,17 @@ func (s *wsSession) nodeToClient() {
 						held = false
 					}
 					s.failClient(closePolicyViolation, "idle timeout")
+					if s.hasPendingABCI() {
+						s.closeClient()
+						continue
+					}
 					return
 				}
 				if s.recentlyActive() {
+					continue
+				}
+				if s.hasPendingABCI() {
+					s.closeClient()
 					continue
 				}
 			}
@@ -1620,7 +1628,9 @@ func (s *wsSession) writeNode(frame []byte) error {
 func (s *wsSession) failClient(code int, reason string) {
 	s.failOnce.Do(func() {
 		_ = s.writeClient(encodeFrame(opClose, closePayload(code, reason), false))
-		_ = s.writeNode(encodeFrame(opClose, closePayload(code, reason), true))
+		if !s.hasPendingABCI() {
+			_ = s.writeNode(encodeFrame(opClose, closePayload(code, reason), true))
+		}
 	})
 }
 

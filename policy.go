@@ -1887,15 +1887,7 @@ func decodeABCIDataForMode(raw string, mode abciDataMode) ([][]byte, bool) {
 		if !ok {
 			return nil, false
 		}
-		out := [][]byte{b}
-		s := strings.TrimSpace(raw)
-		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-			var unq string
-			if json.Unmarshal([]byte(s), &unq) == nil && !bytes.Equal([]byte(unq), b) {
-				out = append(out, []byte(unq))
-			}
-		}
-		return out, true
+		return [][]byte{b}, true
 	case abciDataJSONRPC:
 		if b, ok := decodeABCIData(raw, true); ok {
 			return [][]byte{b}, true

@@ -542,9 +542,13 @@ func TestABCIQueryPaginationCapsGETPOSTWSAndLCD(t *testing.T) {
 			t.Errorf("live RPC GET unquoted data %s: got %d, want 400", uri, code)
 		}
 	}
-	// Compute inspectRPCABCI treats quoted data="..." as raw bytes (not hex), so hex-looking
-	// quoted strings do not decode as valid protobuf contract payloads.
-	contract := "secret1examplecontractquote0000000000000001"
+	// Compute inspectRPCABCI treats quoted data="..." via JSON unquoting (matching CometBFT),
+	// so hex-looking quoted strings do not decode as hex, while JSON-escaped protobuf strings
+	// (e.g. \u000a) extract the true contract address cleanly.
+	contract := "secret1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq01" // 45 bytes == 0x2d == '-'
+	if len(contract) != 45 {
+		t.Fatalf("test setup error: contract len=%d, want 45", len(contract))
+	}
 	quotedHexReq, _ := http.NewRequest(http.MethodGet,
 		fmt.Sprintf(`http://127.0.0.1/abci_query?path="/secret.compute.v1beta1.Query/QuerySecretContract"&data="%s"`,
 			hex.EncodeToString(pbString(1, contract))), nil)
@@ -556,6 +560,36 @@ func TestABCIQueryPaginationCapsGETPOSTWSAndLCD(t *testing.T) {
 			hex.EncodeToString(pbString(1, contract))), nil)
 	if isABCI, isCompute, invalid, _ := inspectRPCABCI(unquotedHexReq, nil, nil); !isABCI || !isCompute || !invalid {
 		t.Fatalf("inspectRPCABCI unquoted non-0x data = (%v,%v,%v), want (true,true,true)", isABCI, isCompute, invalid)
+	}
+	// JSON-escaped quoted protobuf payload: field 5 (32 bytes) + field 1 (45-byte contract) + field 2 ("abcd").
+	escapedComputeData := `"* \u0061` + strings.Repeat("a", 31) + `\u000a-` + contract + `\u0012\u0004abcd"`
+	escapedComputeReq, _ := http.NewRequest(http.MethodGet,
+		"http://127.0.0.1/abci_query?path="+url.QueryEscape(`"/secret.compute.v1beta1.Query/QuerySecretContract"`)+
+			"&data="+url.QueryEscape(escapedComputeData), nil)
+	isABCI, isCompute, inv, contracts := inspectRPCABCI(escapedComputeReq, nil, nil)
+	if !isABCI || !isCompute || inv || len(contracts) != 1 || contracts[0] != contract {
+		t.Fatalf("inspectRPCABCI JSON-escaped quoted data = (%v,%v,%v,%v), want (true,true,false,[%s])",
+			isABCI, isCompute, inv, contracts, contract)
+	}
+	// Legitimate JSON-escaped quoted protobuf starting with \u000a (PageRequest{limit: 50}) is allowed on GET /abci_query.
+	escapedValidPageURI := `/abci_query?path=` + url.QueryEscape(`"/cosmos.auth.v1beta1.Query/Accounts"`) +
+		`&data=` + url.QueryEscape(`"\u000a\u0002\u0018\u0032"`)
+	if why, _ := CheckRPC(false, http.MethodGet, escapedValidPageURI, "", nil); why != allow {
+		t.Fatalf("CheckRPC GET valid JSON-escaped quoted PageRequest: got %q, want allow", why)
+	}
+	if code, _, _ := httpGet(t, "http://"+rpcAddr+escapedValidPageURI); code != http.StatusOK {
+		t.Fatalf("live RPC GET valid JSON-escaped quoted PageRequest: got %d, want 200", code)
+	}
+	// JSON-escaped quoted PageRequest with count_total=true is rejected with reasonPageLimit; invalid JSON escape is rejected with reasonParse.
+	escapedCountTotalURI := `/abci_query?path=` + url.QueryEscape(`"/cosmos.auth.v1beta1.Query/Accounts"`) +
+		`&data=` + url.QueryEscape(`"\u000a\u0004\u0018\u0001\u0020\u0001"`)
+	if why, _ := CheckRPC(false, http.MethodGet, escapedCountTotalURI, "", nil); why != reasonPageLimit {
+		t.Fatalf("CheckRPC GET JSON-escaped quoted count_total=true: got %q, want %q", why, reasonPageLimit)
+	}
+	badJSONEscapeURI := `/abci_query?path=` + url.QueryEscape(`"/cosmos.auth.v1beta1.Query/Accounts"`) +
+		`&data=` + url.QueryEscape(`"\x0a\x02\x18\x32"`)
+	if why, _ := CheckRPC(false, http.MethodGet, badJSONEscapeURI, "", nil); why != reasonParse {
+		t.Fatalf("CheckRPC GET invalid JSON escape in quoted data: got %q, want %q", why, reasonParse)
 	}
 	// Malformed protobuf data on GET & JSON-RPC POST /abci_query also fails closed with 400.
 	if why, _ := CheckRPC(false, http.MethodGet, `/abci_query?path="/cosmos.auth.v1beta1.Query/Accounts"&data=0x`+malformedHex, "", nil); why == allow || why.Status() != http.StatusBadRequest {
@@ -1484,5 +1518,119 @@ func TestWebSocketClientWriteErrorRaceHoldsGateSlot(t *testing.T) {
 		if inf := g.Snapshot().ABCI.Backends[0].InFlight; inf != 0 {
 			t.Fatalf("round %d: ABCI gate slot did not release after backend replied (in_flight=%d)", i, inf)
 		}
+	}
+}
+
+func TestWebSocketIdleTimeoutWhilePendingABCIHoldsGateSlot(t *testing.T) {
+	workHold := make(chan struct{})
+	abciEntered := make(chan struct{}, 1)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+			wsAccept(r.Header.Get("Sec-WebSocket-Key")))
+		brw.Flush()
+		var writeMu sync.Mutex
+		for {
+			f, err := readFrameHeader(brw)
+			if err != nil {
+				return
+			}
+			p := make([]byte, f.length)
+			if _, err := io.ReadFull(brw, p); err != nil {
+				return
+			}
+			for i := range p {
+				p[i] ^= f.mask[i%4]
+			}
+			if f.opcode == opClose {
+				return
+			}
+			if f.opcode == opPing {
+				writeMu.Lock()
+				_, _ = conn.Write(encodeFrame(opPong, p, false))
+				writeMu.Unlock()
+				continue
+			}
+			if f.opcode == opPong {
+				continue
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.Unmarshal(p, &req)
+			if req.Method == "abci_query" {
+				select {
+				case abciEntered <- struct{}{}:
+				default:
+				}
+				go func(id json.RawMessage) {
+					<-workHold
+					out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"ok": true}})
+					writeMu.Lock()
+					_, _ = conn.Write(encodeFrame(opText, out, false))
+					writeMu.Unlock()
+				}(append(json.RawMessage(nil), req.ID...))
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	// Configure ws_app_idle_timeout_ms (80ms) shorter than abci.backend_timeout_ms (3000ms).
+	raw, _ := json.Marshal(Config{
+		RPCBackends:        []BackendEntry{{Name: "rpc0", URL: wsSrv.URL, HealthURL: wsSrv.URL + "/health"}},
+		WSAppIdleTimeoutMS: 80,
+		ABCI: ABCIConfig{
+			PerNodeMax:       1,
+			QueueMax:         intPtr(0),
+			QueueTimeoutMS:   1000,
+			BackendTimeoutMS: 3000,
+		},
+	})
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, rpcAddr, _ := startGuard(t, cfg)
+	g.wsIdle = 120 * time.Millisecond
+
+	c, resp := dialGuard(t, rpcAddr, "rpc.example.com", "198.51.100.77")
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("ws upgrade: %d", resp.StatusCode)
+	}
+	if _, err := c.conn.Write(encodeFrame(opText, []byte(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":"/store/acc/key","data":"01"}}`), true)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-abciEntered:
+	case <-time.After(2 * time.Second):
+		close(workHold)
+		t.Fatal("abci_query did not reach backend")
+	}
+
+	// Wait past ws_app_idle_timeout_ms (80ms) while backend work is still held.
+	time.Sleep(180 * time.Millisecond)
+	if inf := g.Snapshot().ABCI.Backends[0].InFlight; inf != 1 {
+		close(workHold)
+		t.Fatalf("ws app-idle timeout released ABCI gate slot early: in_flight=%d, want 1", inf)
+	}
+
+	// Release backend work and verify the gate slot releases cleanly once the reply arrives.
+	close(workHold)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && g.Snapshot().ABCI.Backends[0].InFlight != 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if inf := g.Snapshot().ABCI.Backends[0].InFlight; inf != 0 {
+		t.Fatalf("ABCI gate slot leaked after backend reply post-idle-timeout: in_flight=%d", inf)
 	}
 }
