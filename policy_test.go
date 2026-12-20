@@ -39,8 +39,8 @@ func TestRPCURIAllowed(t *testing.T) {
 		`/tx_search?query="transfer.recipient='secret1xyz'"&per_page=30&page=1&order_by="desc"`,
 		`/tx_search?query="message.sender='secret1abc'"`,
 		`/tx_search?query="message.sender='secret1abc' AND message.action='/cosmos.bank.v1beta1.MsgSend'"`,
-		`/tx_search?query="message.memo='exists'"`,
-		`/tx_search?query="wasm.note='a < b'"`,
+		`/tx_search?query="tx.height=5 AND message.memo='exists'"`,
+		`/tx_search?query="tx.height=5 AND wasm.note='a < b'"`,
 		`/block_search?query="block.height=10"`,
 		"/tx_search?query=0x" + hex.EncodeToString([]byte("tx.height=5")),
 		"/broadcast_tx_sync?tx=0x0102",
@@ -307,7 +307,7 @@ func TestLCDAllowed(t *testing.T) {
 		"/cosmos/bank/v1beta1/balances/secret1abc",
 		"/cosmos/bank/v1beta1/balances/secret1abc?pagination.limit=1000",
 		"/cosmos/bank/v1beta1/balances/secret1abc?pagination.count_total=true&pagination.offset=10000",
-		"/cosmos/auth/v1beta1/accounts?pagination.count_total=false&pagination.offset=100",
+		"/cosmos/auth/v1beta1/accounts?pagination.limit=50&pagination.count_total=false&pagination.offset=100",
 		"/cosmos/bank/v1beta1/spendable_balances/secret1abc?pagination.limit=1000",
 		"/cosmos/staking/v1beta1/validators?status=BOND_STATUS_BONDED&pagination.limit=1000",
 		"/cosmos/staking/v1beta1/delegations/secret1abc?pagination.limit=1000",
@@ -332,7 +332,7 @@ func TestLCDAllowed(t *testing.T) {
 		"/cosmos/tx/v1beta1/txs/ABCDEF",
 		"/cosmos/tx/v1beta1/txs/block/5?pagination.limit=100",
 		"/cosmos/bank/v1beta1/denoms_metadata?pagination.limit=500",
-		"/cosmos/bank/v1beta1/denoms_metadata?pagination.limit=",
+		"/cosmos/bank/v1beta1/balances/secret1abc?pagination.limit=",
 	} {
 		if why := lcdGET(uri); why != allow {
 			t.Errorf("%s: refused (%s)", uri, why)
@@ -448,7 +448,8 @@ func TestGRPCWeb(t *testing.T) {
 		{"accounts page limit too large", "/cosmos.auth.v1beta1.Query/Accounts", bin, grpcWebFrame(pbString(1, string(pbVarint(3, 501)))), reasonPageLimit},
 		{"accounts page offset too large", "/cosmos.auth.v1beta1.Query/Accounts", bin, grpcWebFrame(pbString(1, string(pbVarint(2, 10001)))), reasonPageLimit},
 		{"accounts page count_total", "/cosmos.auth.v1beta1.Query/Accounts", bin, grpcWebFrame(pbString(1, string(pbVarint(4, 1)))), reasonPageLimit},
-		{"accounts page count_total false", "/cosmos.auth.v1beta1.Query/Accounts", bin, grpcWebFrame(pbString(1, string(pbVarint(4, 0)))), allow},
+		{"accounts page count_total false with zero limit", "/cosmos.auth.v1beta1.Query/Accounts", bin, grpcWebFrame(pbString(1, string(pbVarint(4, 0)))), reasonPageLimit},
+		{"accounts page count_total false with positive limit", "/cosmos.auth.v1beta1.Query/Accounts", bin, grpcWebFrame(pbString(1, string(append(pbVarint(3, 50), pbVarint(4, 0)...)))), allow},
 		{"accounts page unknown field plus high limit", "/cosmos.auth.v1beta1.Query/Accounts", bin, grpcWebFrame(pbString(1, string(append(pbVarint(3, 999), pbVarint(99, 1)...)))), reasonPageLimit},
 		{"all balances bounded limit and count_total", "/cosmos.bank.v1beta1.Query/AllBalances", bin, grpcWebFrame(append(pbString(1, "secret1abc"), pbString(2, string(append(pbVarint(3, 1000), pbVarint(4, 1)...)))...)), allow},
 		{"all balances limit over bounded max", "/cosmos.bank.v1beta1.Query/AllBalances", bin, grpcWebFrame(append(pbString(1, "secret1abc"), pbString(2, string(pbVarint(3, 10001)))...)), reasonPageLimit},

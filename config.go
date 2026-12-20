@@ -18,16 +18,18 @@ const (
 	maxPools     = 64
 	maxHosts     = 256
 
-	defaultWSPerIP              = 16
-	defaultWSMax                = 1024
-	defaultWSMsgsPerSec         = 60.0
-	defaultWSMsgsBurst          = 120
-	defaultWSAppIdleTimeoutMS   = 15 * 60 * 1000 // 15 minutes without application frames
-	maxWSAppIdleTimeoutMS       = 24 * 60 * 60 * 1000
-	defaultMaxInflightBodyBytes = int64(256 << 20) // 256 MiB global in-flight body budget
-	maxMaxInflightBodyBytes     = int64(16 << 30)  // 16 GiB upper bound
-	defaultRPCListen            = "127.0.0.1:18657"
-	defaultLCDListen            = "127.0.0.1:18317"
+	defaultWSPerIP               = 16
+	defaultWSMax                 = 1024
+	defaultWSMsgsPerSec          = 60.0
+	defaultWSMsgsBurst           = 120
+	defaultWSAppIdleTimeoutMS    = 15 * 60 * 1000 // 15 minutes without application frames
+	maxWSAppIdleTimeoutMS        = 24 * 60 * 60 * 1000
+	defaultMaxInflightBodyBytes  = int64(256 << 20) // 256 MiB global in-flight body budget
+	maxMaxInflightBodyBytes      = int64(16 << 30)  // 16 GiB upper bound
+	defaultMaxInflightReplyBytes = int64(256 << 20) // 256 MiB global in-flight reply budget
+	maxMaxInflightReplyBytes     = int64(16 << 30)  // 16 GiB upper bound
+	defaultRPCListen             = "127.0.0.1:18657"
+	defaultLCDListen             = "127.0.0.1:18317"
 
 	HardPerNodeCap          = 6
 	defaultPerNodeMax       = 5
@@ -145,22 +147,23 @@ type UARateLimitRule struct {
 
 // Config is the JSON config file.
 type Config struct {
-	RPCListen            string                `json:"rpc_listen"`
-	LCDListen            string                `json:"lcd_listen"`
-	RPCBackends          []BackendEntry        `json:"rpc_backends"`
-	LCDBackends          []BackendEntry        `json:"lcd_backends"`
-	Pools                map[string]PoolConfig `json:"pools,omitempty"`
-	Hosts                map[string]HostConfig `json:"hosts,omitempty"`
-	TrustedProxies       []string              `json:"trusted_proxies"`
-	WSPerIP              int                   `json:"ws_per_ip"`
-	WSMax                int                   `json:"ws_max"`
-	WSMsgsPerSec         float64               `json:"ws_msgs_per_sec,omitempty"`
-	WSMsgsBurst          int                   `json:"ws_msgs_burst,omitempty"`
-	WSAppIdleTimeoutMS   int                   `json:"ws_app_idle_timeout_ms,omitempty"`
-	MaxInflightBodyBytes int64                 `json:"max_inflight_body_bytes,omitempty"`
-	Compute              ComputeConfig         `json:"compute"`
-	ABCI                 ABCIConfig            `json:"abci"`
-	UARateLimits         []UARateLimitRule     `json:"ua_rate_limits,omitempty"`
+	RPCListen             string                `json:"rpc_listen"`
+	LCDListen             string                `json:"lcd_listen"`
+	RPCBackends           []BackendEntry        `json:"rpc_backends"`
+	LCDBackends           []BackendEntry        `json:"lcd_backends"`
+	Pools                 map[string]PoolConfig `json:"pools,omitempty"`
+	Hosts                 map[string]HostConfig `json:"hosts,omitempty"`
+	TrustedProxies        []string              `json:"trusted_proxies"`
+	WSPerIP               int                   `json:"ws_per_ip"`
+	WSMax                 int                   `json:"ws_max"`
+	WSMsgsPerSec          float64               `json:"ws_msgs_per_sec,omitempty"`
+	WSMsgsBurst           int                   `json:"ws_msgs_burst,omitempty"`
+	WSAppIdleTimeoutMS    int                   `json:"ws_app_idle_timeout_ms,omitempty"`
+	MaxInflightBodyBytes  int64                 `json:"max_inflight_body_bytes,omitempty"`
+	MaxInflightReplyBytes int64                 `json:"max_inflight_reply_bytes,omitempty"`
+	Compute               ComputeConfig         `json:"compute"`
+	ABCI                  ABCIConfig            `json:"abci"`
+	UARateLimits          []UARateLimitRule     `json:"ua_rate_limits,omitempty"`
 
 	HealthIntervalMS    int  `json:"health_interval_ms"`
 	HealthTimeoutMS     int  `json:"health_timeout_ms"`
@@ -227,12 +230,13 @@ type settings struct {
 
 	trustedNets []*net.IPNet
 
-	wsPerIP              int
-	wsMax                int
-	wsMsgsPerSec         float64
-	wsMsgsBurst          int
-	wsAppIdleTimeout     time.Duration
-	maxInflightBodyBytes int64
+	wsPerIP               int
+	wsMax                 int
+	wsMsgsPerSec          float64
+	wsMsgsBurst           int
+	wsAppIdleTimeout      time.Duration
+	maxInflightBodyBytes  int64
+	maxInflightReplyBytes int64
 
 	perNodeMax     int
 	queueMax       int
@@ -639,6 +643,14 @@ func ParseConfig(data []byte) (*settings, error) {
 	}
 	if s.maxInflightBodyBytes < 1 || s.maxInflightBodyBytes > maxMaxInflightBodyBytes {
 		return nil, fmt.Errorf("max_inflight_body_bytes %d is outside 1..%d", s.maxInflightBodyBytes, maxMaxInflightBodyBytes)
+	}
+
+	s.maxInflightReplyBytes = c.MaxInflightReplyBytes
+	if s.maxInflightReplyBytes == 0 {
+		s.maxInflightReplyBytes = defaultMaxInflightReplyBytes
+	}
+	if s.maxInflightReplyBytes < 1 || s.maxInflightReplyBytes > maxMaxInflightReplyBytes {
+		return nil, fmt.Errorf("max_inflight_reply_bytes %d is outside 1..%d", s.maxInflightReplyBytes, maxMaxInflightReplyBytes)
 	}
 
 	s.compute, err = parseComputeConfig("compute", c.Compute)
