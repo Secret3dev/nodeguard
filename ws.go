@@ -1246,6 +1246,9 @@ func (s *wsSession) nodeToClient() {
 		}
 		if err != nil {
 			if s.clientClosed.Load() {
+				if p := s.getPendingABCI(); isTimeoutErr(err) && p != nil && time.Now().Before(p.deadline) {
+					continue
+				}
 				return
 			}
 			if isTimeoutErr(err) {

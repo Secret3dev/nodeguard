@@ -1634,3 +1634,125 @@ func TestWebSocketIdleTimeoutWhilePendingABCIHoldsGateSlot(t *testing.T) {
 		t.Fatalf("ABCI gate slot leaked after backend reply post-idle-timeout: in_flight=%d", inf)
 	}
 }
+
+func TestWebSocketClientDisconnectWithShorterIdleDeadlineReleasesOnReply(t *testing.T) {
+	// Client disconnects while nodeToClient is already armed with a short idle
+	// read deadline (60ms) while backend_timeout_ms is much longer (5000ms).
+	// When that older read deadline fires after clientClosed becomes true,
+	// nodeToClient must re-arm to p.deadline and keep draining so the slot
+	// releases immediately when the backend reply arrives (not waiting 5s).
+	workHold := make(chan struct{})
+	abciEntered := make(chan struct{}, 1)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+			wsAccept(r.Header.Get("Sec-WebSocket-Key")))
+		brw.Flush()
+		var writeMu sync.Mutex
+		for {
+			f, err := readFrameHeader(brw)
+			if err != nil {
+				return
+			}
+			p := make([]byte, f.length)
+			if _, err := io.ReadFull(brw, p); err != nil {
+				return
+			}
+			for i := range p {
+				p[i] ^= f.mask[i%4]
+			}
+			if f.opcode == opClose {
+				return
+			}
+			if f.opcode == opPing {
+				writeMu.Lock()
+				_, _ = conn.Write(encodeFrame(opPong, p, false))
+				writeMu.Unlock()
+				continue
+			}
+			if f.opcode == opPong {
+				continue
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.Unmarshal(p, &req)
+			if req.Method == "abci_query" {
+				select {
+				case abciEntered <- struct{}{}:
+				default:
+				}
+				go func(id json.RawMessage) {
+					<-workHold
+					out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"ok": true}})
+					writeMu.Lock()
+					_, _ = conn.Write(encodeFrame(opText, out, false))
+					writeMu.Unlock()
+				}(append(json.RawMessage(nil), req.ID...))
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	raw, _ := json.Marshal(Config{
+		RPCBackends:        []BackendEntry{{Name: "rpc0", URL: wsSrv.URL, HealthURL: wsSrv.URL + "/health"}},
+		WSAppIdleTimeoutMS: 60,
+		ABCI: ABCIConfig{
+			PerNodeMax:       1,
+			QueueMax:         intPtr(0),
+			QueueTimeoutMS:   1000,
+			BackendTimeoutMS: 5000,
+		},
+	})
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, rpcAddr, _ := startGuard(t, cfg)
+	g.wsIdle = 60 * time.Millisecond
+
+	c, resp := dialGuard(t, rpcAddr, "rpc.example.com", "198.51.100.78")
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("ws upgrade: %d", resp.StatusCode)
+	}
+	if _, err := c.conn.Write(encodeFrame(opText, []byte(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":"/store/acc/key","data":"01"}}`), true)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-abciEntered:
+	case <-time.After(2 * time.Second):
+		close(workHold)
+		t.Fatal("abci_query did not reach backend")
+	}
+
+	// Disconnect client immediately so clientClosed=true before the older 60ms read deadline fires.
+	c.conn.Close()
+
+	// Wait past the older 60ms idle read deadline while backend work is still running.
+	time.Sleep(150 * time.Millisecond)
+	if inf := g.Snapshot().ABCI.Backends[0].InFlight; inf != 1 {
+		close(workHold)
+		t.Fatalf("slot released before backend replied: in_flight=%d, want 1", inf)
+	}
+
+	// Release backend work: slot MUST release promptly (well under 5000ms backend_timeout_ms).
+	startRelease := time.Now()
+	close(workHold)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) && g.Snapshot().ABCI.Backends[0].InFlight != 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if inf := g.Snapshot().ABCI.Backends[0].InFlight; inf != 0 {
+		t.Fatalf("ABCI gate slot stayed stuck after backend reply (in_flight=%d after %v, backend_timeout=5s)", inf, time.Since(startRelease))
+	}
+}
