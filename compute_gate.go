@@ -855,8 +855,9 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		if releaseBody != nil {
 			releaseBody()
 		}
-		setErrorWriteDeadline(w)
+		cg.guard.setErrorWriteDeadline(w)
 		writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+		flushResponse(w)
 		return false, false
 	}
 
@@ -893,8 +894,9 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 			releaseBody()
 		}
 		b.errors.Add(1)
-		setErrorWriteDeadline(w)
+		cg.guard.setErrorWriteDeadline(w)
 		http.Error(w, "compute backend error", http.StatusBadGateway)
+		flushResponse(w)
 		return false, false
 	}
 	for k, vs := range r.Header {
@@ -908,6 +910,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	outReq.ContentLength = int64(len(body))
 
 	resp, err := cg.client.Do(outReq)
+	outReq = nil
 	if err != nil {
 		cancel()
 		releaseSlot()
@@ -927,14 +930,17 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 			return false, false
 		}
 		b.errors.Add(1)
-		setErrorWriteDeadline(w)
+		cg.guard.setErrorWriteDeadline(w)
 		if errors.Is(bgCtx.Err(), context.DeadlineExceeded) {
 			http.Error(w, "compute backend timeout", http.StatusGatewayTimeout)
+			flushResponse(w)
 			return false, false
 		}
 		http.Error(w, "compute backend error", http.StatusBadGateway)
+		flushResponse(w)
 		return false, false
 	}
+	resp.Request = nil
 
 	// If the client already hung up while the backend was executing, drain
 	// the upstream body until EOF/timeout before releasing the compute slot.
@@ -1003,8 +1009,9 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 			releaseBody()
 		}
 		releaseReply()
-		setErrorWriteDeadline(w)
+		cg.guard.setErrorWriteDeadline(w)
 		writeReplyBudget503(w)
+		flushResponse(w)
 		return false, false
 	}
 
@@ -1025,12 +1032,14 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 			return false, false
 		}
 		b.errors.Add(1)
-		setErrorWriteDeadline(w)
+		cg.guard.setErrorWriteDeadline(w)
 		if errors.Is(bgCtx.Err(), context.DeadlineExceeded) {
 			http.Error(w, "compute backend timeout", http.StatusGatewayTimeout)
+			flushResponse(w)
 			return false, false
 		}
 		http.Error(w, "compute backend error", http.StatusBadGateway)
+		flushResponse(w)
 		return false, false
 	}
 
@@ -1048,8 +1057,9 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		buf = nil
 		releaseReply()
 		b.errors.Add(1)
-		setErrorWriteDeadline(w)
+		cg.guard.setErrorWriteDeadline(w)
 		http.Error(w, "compute response too large", http.StatusBadGateway)
+		flushResponse(w)
 		return false, false
 	}
 
@@ -1059,13 +1069,13 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	if releaseContract != nil {
 		releaseContract()
 	}
+	body = nil
 	if releaseBody != nil {
 		releaseBody()
 	}
 
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(timeout))
-		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	}
 	respHdr := make(http.Header, len(resp.Header))
 	for k, vs := range resp.Header {
@@ -1077,6 +1087,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(buf)
+	flushResponse(w)
 	buf = nil
 	releaseReply()
 	return true, false
@@ -1116,8 +1127,9 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 			if releaseBody != nil {
 				releaseBody()
 			}
-			setErrorWriteDeadline(w)
+			cg.guard.setErrorWriteDeadline(w)
 			writeReplyBudget503(w)
+			flushResponse(w)
 			return
 		}
 	}
@@ -1132,9 +1144,10 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 			if releaseBody != nil {
 				releaseBody()
 			}
-			setErrorWriteDeadline(w)
+			cg.guard.setErrorWriteDeadline(w)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "per-contract compute limit exceeded, retry", http.StatusTooManyRequests)
+			flushResponse(w)
 			return
 		}
 		if rel != nil {
@@ -1156,9 +1169,10 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 			if releaseBody != nil {
 				releaseBody()
 			}
-			setErrorWriteDeadline(w)
+			cg.guard.setErrorWriteDeadline(w)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "compute queue full, retry", http.StatusTooManyRequests)
+			flushResponse(w)
 			return
 		case http.StatusServiceUnavailable:
 			if releaseContract != nil {
@@ -1167,13 +1181,15 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 			if releaseBody != nil {
 				releaseBody()
 			}
-			setErrorWriteDeadline(w)
+			cg.guard.setErrorWriteDeadline(w)
 			if hadDialFail {
 				http.Error(w, "compute backend error", http.StatusBadGateway)
+				flushResponse(w)
 				return
 			}
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "no healthy compute backend", http.StatusServiceUnavailable)
+			flushResponse(w)
 			return
 		default:
 			return

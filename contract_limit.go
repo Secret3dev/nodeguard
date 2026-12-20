@@ -23,6 +23,7 @@ const (
 	syntheticComputeCodesBucket           = "__compute_codes__"
 	syntheticComputeContractsByCodeBucket = "__compute_contracts_by_code__"
 	syntheticTxSimulateBucket             = "__tx_simulate__"
+	syntheticUnaddressedComputeBucket     = "__compute_unaddressed__"
 	syntheticUnknownContractBucket        = "__compute_unknown__"
 	bech32Charset                         = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 )
@@ -256,6 +257,8 @@ func computeSyntheticBucket(rawPath string) string {
 				return syntheticComputeCodesBucket
 			case "contractsbycodeid", "contractsbycode":
 				return syntheticComputeContractsByCodeBucket
+			case "code", "codehashbycodeid", "addressbylabel", "codeinfo", "pinnedcodes", "params", "buildaddress":
+				return syntheticUnaddressedComputeBucket
 			}
 		}
 		return ""
@@ -267,6 +270,9 @@ func computeSyntheticBucket(rawPath string) string {
 		}
 		switch segs[3] {
 		case "codes":
+			if len(segs) >= 5 && segs[4] == "pinned" {
+				return syntheticUnaddressedComputeBucket
+			}
 			return syntheticComputeCodesBucket
 		case "code":
 			if len(segs) == 4 {
@@ -275,6 +281,11 @@ func computeSyntheticBucket(rawPath string) string {
 			if len(segs) >= 6 && segs[5] == "contracts" {
 				return syntheticComputeContractsByCodeBucket
 			}
+			if len(segs) == 5 {
+				return syntheticUnaddressedComputeBucket
+			}
+		case "params":
+			return syntheticUnaddressedComputeBucket
 		}
 		return ""
 	}
@@ -297,6 +308,15 @@ func computeSyntheticBucket(rawPath string) string {
 		if len(segs) >= 5 && segs[4] == "contracts" {
 			return syntheticComputeContractsByCodeBucket
 		}
+		if len(segs) >= 4 {
+			return syntheticUnaddressedComputeBucket
+		}
+	case "code_hash":
+		if len(segs) >= 4 && segs[3] == "by_code_id" {
+			return syntheticUnaddressedComputeBucket
+		}
+	case "label", "contract_address", "params":
+		return syntheticUnaddressedComputeBucket
 	}
 	return ""
 }

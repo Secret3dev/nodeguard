@@ -643,11 +643,11 @@ func checkMethodArgs(method string, args map[string][]string, dataMode abciDataM
 // /v1/<method> and /<method> are evaluated identically.
 func cleanRPCPath(raw string) string {
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(raw)))
+	for strings.HasPrefix(clean, "/v1/") {
+		clean = clean[len("/v1"):]
+	}
 	if clean == "/v1" {
 		return "/"
-	}
-	if strings.HasPrefix(clean, "/v1/") {
-		clean = clean[len("/v1"):]
 	}
 	return clean
 }

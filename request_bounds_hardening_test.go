@@ -1028,3 +1028,226 @@ func TestDotSegmentsDialOnlyRetryAndHopByHop(t *testing.T) {
 		t.Fatalf("custom header stripped: %v", h)
 	}
 }
+
+// ---- 11. Streaming body budget retention, error flush deadline, and buckets -
+
+func TestStreamingPOSTHoldsBodyBudgetUntilStreamEnds(t *testing.T) {
+	started := make(chan struct{}, 1)
+	releaseUp := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"part1"}`))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-releaseUp
+		_, _ = w.Write([]byte(`{"tail":"done"}`))
+	}))
+	defer up.Close()
+
+	cfg := testConfig(t, []string{up.URL}, nil)
+	g, rpcAddr, _ := startGuard(t, cfg)
+
+	body := []byte(strings.Repeat(" ", 2<<20) + `{"jsonrpc":"2.0","id":1,"method":"status"}`)
+	done := make(chan int, 1)
+	go func() {
+		c, _, _ := httpPostIP(t, "http://"+rpcAddr+"/", "application/json", "198.51.100.77", body)
+		done <- c
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("streaming backend did not receive request")
+	}
+	// While upstream response is still streaming, bodyBudget must remain charged.
+	time.Sleep(50 * time.Millisecond)
+	used, _ := g.bodyBudget.stats()
+	if used < int64(len(body)) {
+		close(releaseUp)
+		t.Fatalf("bodyBudget released early during streaming reply: used=%d, want >= %d", used, len(body))
+	}
+
+	close(releaseUp)
+	if c := <-done; c != http.StatusOK {
+		t.Fatalf("streaming POST status: got %d, want 200", c)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if u, _ := g.bodyBudget.stats(); u == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if u, _ := g.bodyBudget.stats(); u != 0 {
+		t.Fatalf("bodyBudget leaked %d bytes after streaming POST completed", u)
+	}
+}
+
+func TestErrorWriteDeadlineBoundsNonReadingPipelinedClient(t *testing.T) {
+	f := newFakeRPC(t)
+	cfg := testConfig(t, []string{f.srv.URL}, nil)
+	g, rpcAddr, _ := startGuard(t, cfg)
+	g.errorWriteTimeout.Store(int64(200 * time.Millisecond))
+
+	// A. Non-reading pipelined client on GET /genesis must be closed promptly after errorWriteTimeout.
+	c, err := net.Dial("tcp", rpcAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.(*net.TCPConn).SetReadBuffer(4096)
+
+	// Pipeline enough GET /genesis requests so the ~200-byte 403 replies overflow
+	// loopback socket buffers while the client does not read.
+	reqLine := "GET /genesis HTTP/1.1\r\nHost: rpc.example.com\r\n\r\n"
+	pipelined := strings.Repeat(reqLine, 20000)
+	go func() {
+		_, _ = io.WriteString(c, pipelined)
+	}()
+
+	// Do not read at all for 600ms (> 200ms errorWriteTimeout); server must hit
+	// the write deadline and close the TCP connection while client is stalled.
+	time.Sleep(600 * time.Millisecond)
+
+	// Now drain buffered kernel bytes: we must hit EOF/reset immediately because
+	// the server already closed the connection (never blocking on IdleTimeout).
+	drainStart := time.Now()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, rerr := io.Copy(io.Discard, c)
+	drainElapsed := time.Since(drainStart)
+	if isTimeoutErr(rerr) {
+		t.Fatalf("server kept non-reading pipelined connection open past errorWriteTimeout (drained %d bytes in %v)", n, drainElapsed)
+	}
+	if drainElapsed > 1500*time.Millisecond {
+		t.Fatalf("pipelined non-reading client did not close promptly (%v)", drainElapsed)
+	}
+
+	// B. Keep-alive client idling past errorWriteTimeout still succeeds on next request.
+	ka, err := net.Dial("tcp", rpcAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ka.Close()
+	br := bufio.NewReader(ka)
+	if _, err := io.WriteString(ka, "GET /genesis HTTP/1.1\r\nHost: rpc.example.com\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp1, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusForbidden {
+		t.Fatalf("keep-alive req 1: got %d, want 403", resp1.StatusCode)
+	}
+
+	// Sleep past errorWriteTimeout (200ms) before sending req 2 on the same connection.
+	time.Sleep(300 * time.Millisecond)
+	if _, err := io.WriteString(ka, "GET /status HTTP/1.1\r\nHost: rpc.example.com\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("keep-alive req 2 after idle: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("keep-alive req 2: got %d, want 200", resp2.StatusCode)
+	}
+}
+
+func TestRepeatedV1PrefixAndUnaddressedComputeBucketIsolation(t *testing.T) {
+	// Repeated /v1/ prefixes normalize identically.
+	for _, tc := range []struct {
+		uri  string
+		want Reason
+	}{
+		{"/v1/v1/genesis", reasonMethod},
+		{"/v1/v1/v1/dump_consensus_state", reasonMethod},
+		{`/v1/v1/tx_search?query="tx.height>0"`, reasonUnbounded},
+		{`/v1/v1/abci_query?path="/store/bank/subspace"`, reasonSubspace},
+	} {
+		if why, _ := CheckRPC(false, http.MethodGet, tc.uri, "", nil); why != tc.want {
+			t.Errorf("GET %s: got %q, want %q", tc.uri, why, tc.want)
+		}
+	}
+	if why, _ := CheckRPC(true, http.MethodPost, "/v1/v1/", "application/json", []byte(`{"jsonrpc":"2.0","id":1,"method":"genesis"}`)); why != reasonMethod {
+		t.Fatalf("POST /v1/v1/ genesis: got %q, want %q", why, reasonMethod)
+	}
+
+	// Valid unaddressed compute routes use __compute_unaddressed__, separate from __compute_unknown__.
+	for _, tc := range []struct {
+		path string
+		ct   string
+		body []byte
+		want string
+	}{
+		{"/compute/v1beta1/code_hash/by_code_id/1", "", nil, syntheticUnaddressedComputeBucket},
+		{"/secret/compute/v1beta1/code_hash/by_code_id/42", "", nil, syntheticUnaddressedComputeBucket},
+		{"/compute/v1beta1/code/1", "", nil, syntheticUnaddressedComputeBucket},
+		{"/cosmwasm/wasm/v1/code/1", "", nil, syntheticUnaddressedComputeBucket},
+		{"/secret.compute.v1beta1.Query/CodeHashByCodeID", "application/grpc-web+proto", grpcWebFrame(pbVarint(1, 1)), syntheticUnaddressedComputeBucket},
+		{"/compute/v1beta1/query/notbech32/abcd", "", nil, syntheticUnknownContractBucket},
+	} {
+		got, invalid := extractContractAddress(tc.path, tc.ct, tc.body)
+		if invalid || got != tc.want {
+			t.Errorf("extractContractAddress(%q) = (%q, %v), want (%q, false)", tc.path, got, invalid, tc.want)
+		}
+	}
+
+	// End-to-end: holding a malformed contract query (__compute_unknown__) must NOT throttle valid unaddressed code_hash/by_code_id (__compute_unaddressed__).
+	lcd := newFakeLCD(t, "lcd0", 0)
+	hold := lcd.holdAll()
+	raw, _ := json.Marshal(Config{
+		LCDBackends: []BackendEntry{{Name: "lcd0", URL: lcd.srv.URL, HealthURL: lcd.srv.URL + "/health"}},
+		Compute: ComputeConfig{
+			PerNodeMax:     4,
+			QueueMax:       intPtr(0),
+			QueueTimeoutMS: 2000,
+			PerContractMax: 1,
+		},
+	})
+	cfg, _ := ParseConfig(raw)
+	_, _, lcdAddr := startGuard(t, cfg)
+
+	done := make(chan int, 2)
+	go func() {
+		c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/query/notbech32/abcd", "198.51.100.1")
+		done <- c
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && lcd.cur.Load() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Valid unaddressed lookup enters backend concurrently despite __compute_unknown__ being full!
+	go func() {
+		c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/code_hash/by_code_id/1", "198.51.100.2")
+		done <- c
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && lcd.cur.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if lcd.cur.Load() != 2 {
+		close(hold)
+		t.Fatalf("valid unaddressed compute route was throttled by malformed contract bucket (in_flight=%d, want 2)", lcd.cur.Load())
+	}
+	close(hold)
+	for i := 0; i < 2; i++ {
+		if c := <-done; c != http.StatusOK {
+			t.Fatalf("held req %d failed: %d", i, c)
+		}
+	}
+}
