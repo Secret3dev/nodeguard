@@ -32,7 +32,29 @@ const (
 	bodyReadChunkBytes         = 32 << 10
 	maxPerIPInflightBodyBytes  = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies
 	maxPerIPInflightReplyBytes = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight replies
+	defaultErrorWriteTimeout   = 5 * time.Second
 )
+
+func (g *Guard) errWriteTimeout() time.Duration {
+	if g != nil {
+		if d := time.Duration(g.errorWriteTimeout.Load()); d > 0 {
+			return d
+		}
+	}
+	return defaultErrorWriteTimeout
+}
+
+func (g *Guard) setErrorWriteDeadline(w http.ResponseWriter) {
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(g.errWriteTimeout()))
+	}
+}
+
+func flushResponse(w http.ResponseWriter) {
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.Flush()
+	}
+}
 
 func perIPBodyLimit(globalLimit int64) int64 {
 	p := globalLimit / 8
@@ -210,11 +232,13 @@ type Guard struct {
 	bodyBudget  bodyByteBudget
 	replyBudget replyByteBudget
 
-	dialFunc         func(ctx context.Context, network, addr string) (net.Conn, error)
-	dialTimeout      time.Duration
-	handshakeTimeout time.Duration
-	wsIdle           time.Duration
-	wsAppIdle        time.Duration
+	dialFunc          func(ctx context.Context, network, addr string) (net.Conn, error)
+	dialTimeout       time.Duration
+	handshakeTimeout  time.Duration
+	wsIdle            time.Duration
+	wsAppIdle         time.Duration
+	wsMsgReadTimeout  atomic.Int64
+	errorWriteTimeout atomic.Int64
 
 	healthClient *http.Client
 	rpcClient    *http.Client
@@ -481,9 +505,11 @@ func (g *Guard) countBlock(why Reason, where string) {
 
 func (g *Guard) checkUARateLimit(w http.ResponseWriter, r *http.Request) bool {
 	if _, ok := g.ua.allow(r.Host, r.Header.Get("User-Agent")); !ok {
+		g.setErrorWriteDeadline(w)
 		w.Header().Set("Retry-After", "1")
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "rate limit exceeded, retry", http.StatusTooManyRequests)
+		flushResponse(w)
 		return false
 	}
 	return true
@@ -859,12 +885,9 @@ type RPCHandler struct {
 
 func jsonRPCBusyError(v *RPCVerdict, msg string) []byte {
 	one := func(id json.RawMessage) map[string]any {
-		if len(bytes.TrimSpace(id)) == 0 {
-			id = json.RawMessage("null")
-		}
 		return map[string]any{
 			"jsonrpc": "2.0",
-			"id":      id,
+			"id":      boundedErrorID(id),
 			"error": map[string]any{
 				"code":    -32005,
 				"message": msg,
@@ -892,7 +915,7 @@ func jsonRPCBusyError(v *RPCVerdict, msg string) []byte {
 func writeABCI429(w http.ResponseWriter, v *RPCVerdict, msg string) {
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Cache-Control", "no-store")
-	if v != nil && (v.HasABCIQuery || v.HasSearch) {
+	if v != nil && (v.HasABCIQuery || v.HasSearch || v.HasHeavyRPC) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write(append(jsonRPCBusyError(v, msg), '\n'))
@@ -913,17 +936,42 @@ func writeLCDError(w http.ResponseWriter, status int, msg string) {
 	_, _ = w.Write(append(b, '\n'))
 }
 
+// boundedBody owns a buffered HTTP request body alongside its body-budget
+// release callback. Passing *boundedBody down the proxy call chain ensures
+// releaseAll() drops the sole slice reference across all caller frames before
+// releasing bodyBudget.
+type boundedBody struct {
+	data    []byte
+	release func()
+}
+
+func (b *boundedBody) bytes() []byte {
+	if b == nil {
+		return nil
+	}
+	return b.data
+}
+
+func (b *boundedBody) releaseAll() {
+	if b == nil {
+		return
+	}
+	b.data = nil
+	if b.release != nil {
+		b.release()
+	}
+}
+
 // readBoundedBody reads r.Body up to maxBodyBytes while charging the global
 // and per-IP in-flight body byte budgets incrementally as bytes are actually
-// received. Callers MUST invoke the returned release func once finished with
-// the body slice.
-func (g *Guard) readBoundedBody(r *http.Request) ([]byte, func(), int) {
-	noop := func() {}
+// received. Callers MUST invoke releaseAll on the returned *boundedBody once
+// finished with the body.
+func (g *Guard) readBoundedBody(r *http.Request) (*boundedBody, int) {
 	if r.ContentLength > maxBodyBytes {
-		return nil, noop, http.StatusRequestEntityTooLarge
+		return &boundedBody{}, http.StatusRequestEntityTooLarge
 	}
 	if r.Body == nil || r.Body == http.NoBody {
-		return nil, noop, 0
+		return &boundedBody{}, 0
 	}
 
 	limit := g.config().maxInflightBodyBytes
@@ -945,14 +993,14 @@ func (g *Guard) readBoundedBody(r *http.Request) ([]byte, func(), int) {
 		if n > 0 {
 			if len(out)+n > maxBodyBytes {
 				g.bodyBudget.release(ip, held)
-				return nil, noop, http.StatusRequestEntityTooLarge
+				return &boundedBody{}, http.StatusRequestEntityTooLarge
 			}
 			if ip == "" {
 				ip = g.clientIP(r)
 			}
 			if !g.bodyBudget.tryAcquire(ip, int64(n), limit, ipLimit) {
 				g.bodyBudget.release(ip, held)
-				return nil, noop, http.StatusServiceUnavailable
+				return &boundedBody{}, http.StatusServiceUnavailable
 			}
 			held += int64(n)
 			out = append(out, chunk[:n]...)
@@ -962,20 +1010,23 @@ func (g *Guard) readBoundedBody(r *http.Request) ([]byte, func(), int) {
 		}
 		if err != nil {
 			g.bodyBudget.release(ip, held)
-			return nil, noop, http.StatusBadRequest
+			return &boundedBody{}, http.StatusBadRequest
 		}
 	}
 
 	if held == 0 {
-		return out, noop, 0
+		return &boundedBody{data: out}, 0
 	}
 	var once sync.Once
 	finalIP := ip
 	finalHeld := held
-	return out, func() {
-		once.Do(func() {
-			g.bodyBudget.release(finalIP, finalHeld)
-		})
+	return &boundedBody{
+		data: out,
+		release: func() {
+			once.Do(func() {
+				g.bodyBudget.release(finalIP, finalHeld)
+			})
+		},
 	}, 0
 }
 
@@ -1006,12 +1057,29 @@ func writeReplyBudget503(w http.ResponseWriter) {
 // hang-up cannot release the backend slot while the backend keeps executing.
 // When computeCap > 0, the slot also consumes from the shared per-physical-host
 // compute concurrency pool.
-func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []byte, gate *ABCIGate, kind string, computeCap int, v *RPCVerdict) {
+func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, gate *ABCIGate, kind string, computeCap int, v *RPCVerdict, releaseContract func()) {
 	var client *http.Client
 	if kind == "rpc" {
 		client = g.rpcClient
 	} else {
 		client = g.lcdClient
+	}
+	if hasDotSegment(r.URL) {
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		g.setErrorWriteDeadline(w)
+		if kind == "lcd" {
+			writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(append(JSONRPCError(RPCVerdict{Reason: reasonParse}), '\n'))
+		}
+		flushResponse(w)
+		return
 	}
 	replyLimit := g.config().maxInflightReplyBytes
 	if replyLimit <= 0 {
@@ -1020,7 +1088,13 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 	replyIPLimit := perIPReplyLimit(replyLimit)
 	clientIP := g.clientIP(r)
 	if g.replyBudget.exhausted(clientIP, replyLimit, replyIPLimit) {
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		g.setErrorWriteDeadline(w)
 		writeReplyBudget503(w)
+		flushResponse(w)
 		return
 	}
 	isCompute := computeCap > 0
@@ -1032,22 +1106,35 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		var b *gatedBackend
 		var status int
 		if isCompute {
-			b, status = gate.acquireExcludingCompute(r.Context(), computeCap, exclude)
+			b, status = gate.acquireExcludingCompute(r.Context(), clientIP, computeCap, exclude)
 		} else {
-			b, status = gate.acquireExcluding(r.Context(), 0, exclude)
+			b, status = gate.acquireExcluding(r.Context(), clientIP, 0, exclude)
 		}
 		switch status {
 		case 0:
 		case http.StatusTooManyRequests:
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
+			g.setErrorWriteDeadline(w)
 			writeABCI429(w, v, "abci_query queue full, retry")
+			flushResponse(w)
 			return
 		case http.StatusServiceUnavailable:
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
+			g.setErrorWriteDeadline(w)
 			if hadDialFail {
 				http.Error(w, "backend error", http.StatusBadGateway)
+				flushResponse(w)
 				return
 			}
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "no healthy backend", http.StatusServiceUnavailable)
+			flushResponse(w)
 			return
 		default:
 			return
@@ -1063,12 +1150,20 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			target.RawPath = joinPath(b.target.Path, r.URL.RawPath)
 		}
 
-		outReq, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(body))
+		bodyBytes := reqBody.bytes()
+		outReq, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(bodyBytes))
 		if err != nil {
+			bodyBytes = nil
 			cancel()
-			gate.releaseCompute(b, isCompute)
+			gate.releaseCompute(b, isCompute, clientIP)
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
 			b.errors.Add(1)
+			g.setErrorWriteDeadline(w)
 			http.Error(w, "backend error", http.StatusBadGateway)
+			flushResponse(w)
 			return
 		}
 		for k, vs := range r.Header {
@@ -1079,12 +1174,14 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 		}
 		stripHopByHop(outReq.Header)
 		outReq.Host = r.Host
-		outReq.ContentLength = int64(len(body))
+		outReq.ContentLength = int64(len(bodyBytes))
+		bodyBytes = nil
 
 		resp, err := client.Do(outReq)
+		outReq = nil
 		if err != nil {
 			cancel()
-			gate.releaseCompute(b, isCompute)
+			gate.releaseCompute(b, isCompute, clientIP)
 			if isDialError(err) && attempt < maxDialFailoverTries-1 && r.Context().Err() == nil {
 				b.errors.Add(1)
 				if kind == "rpc" {
@@ -1099,20 +1196,28 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 				hadDialFail = true
 				continue
 			}
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
 			if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 				b.canceled.Add(1)
 				w.WriteHeader(499)
 				return
 			}
 			b.errors.Add(1)
+			g.setErrorWriteDeadline(w)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				http.Error(w, "backend timeout", http.StatusGatewayTimeout)
+				flushResponse(w)
 				return
 			}
 			g.logf("proxy %s abci_query: %v", kind, err)
 			http.Error(w, "backend error", http.StatusBadGateway)
+			flushResponse(w)
 			return
 		}
+		resp.Request = nil
 
 		// If the client already hung up while the backend was executing, drain
 		// the upstream body until EOF/timeout before releasing the gate slot.
@@ -1120,7 +1225,11 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			cancel()
-			gate.releaseCompute(b, isCompute)
+			gate.releaseCompute(b, isCompute, clientIP)
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
 			b.canceled.Add(1)
 			w.WriteHeader(499)
 			return
@@ -1167,23 +1276,26 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			cancel()
-			gate.releaseCompute(b, isCompute)
+			gate.releaseCompute(b, isCompute, clientIP)
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
 			releaseReply()
+			g.setErrorWriteDeadline(w)
 			writeReplyBudget503(w)
+			flushResponse(w)
 			return
-		}
-
-		fullBuffered := len(buf) <= maxABCIResponseBytes && readErr == nil
-		if fullBuffered {
-			resp.Body.Close()
-			cancel()
-			gate.releaseCompute(b, isCompute)
 		}
 
 		if readErr != nil {
 			resp.Body.Close()
 			cancel()
-			gate.releaseCompute(b, isCompute)
+			gate.releaseCompute(b, isCompute, clientIP)
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
 			releaseReply()
 			if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 				b.canceled.Add(1)
@@ -1191,17 +1303,45 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 				return
 			}
 			b.errors.Add(1)
+			g.setErrorWriteDeadline(w)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				http.Error(w, "backend timeout", http.StatusGatewayTimeout)
+				flushResponse(w)
 				return
 			}
 			http.Error(w, "backend error", http.StatusBadGateway)
+			flushResponse(w)
 			return
 		}
 
+		if len(buf) > maxABCIResponseBytes {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			cancel()
+			gate.releaseCompute(b, isCompute, clientIP)
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
+			buf = nil
+			releaseReply()
+			b.errors.Add(1)
+			g.setErrorWriteDeadline(w)
+			http.Error(w, "response too large", http.StatusBadGateway)
+			flushResponse(w)
+			return
+		}
+
+		resp.Body.Close()
+		cancel()
+		gate.releaseCompute(b, isCompute, clientIP)
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+
 		if rc := http.NewResponseController(w); rc != nil {
 			_ = rc.SetWriteDeadline(time.Now().Add(timeout))
-			defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 		}
 		respHdr := make(http.Header, len(resp.Header))
 		for k, vs := range resp.Header {
@@ -1212,27 +1352,10 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, body []by
 			w.Header()[k] = vs
 		}
 		w.WriteHeader(resp.StatusCode)
-		_, writeErr := w.Write(buf)
+		_, _ = w.Write(buf)
+		flushResponse(w)
 		buf = nil
 		releaseReply()
-		if !fullBuffered {
-			var copyErr error
-			if writeErr == nil {
-				_, copyErr = io.Copy(w, resp.Body)
-			}
-			if (writeErr != nil || copyErr != nil) && ctx.Err() == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-			}
-			resp.Body.Close()
-			cancel()
-			gate.releaseCompute(b, isCompute)
-			if writeErr != nil || copyErr != nil {
-				b.errors.Add(1)
-				panic(http.ErrAbortHandler)
-			}
-		} else {
-			cancel()
-		}
 		b.served.Add(1)
 		return
 	}
@@ -1250,7 +1373,7 @@ func isRPCABCIPath(r *http.Request) bool {
 	if r.URL.RawPath != "" {
 		rawPath = r.URL.RawPath
 	}
-	return strings.ToLower(path.Clean("/"+decodePathLenient(rawPath))) == "/abci_query"
+	return cleanRPCPath(rawPath) == "/abci_query"
 }
 
 func isRPCSearchPath(r *http.Request) bool {
@@ -1258,37 +1381,70 @@ func isRPCSearchPath(r *http.Request) bool {
 	if r.URL.RawPath != "" {
 		rawPath = r.URL.RawPath
 	}
-	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
+	clean := cleanRPCPath(rawPath)
 	return clean == "/tx_search" || clean == "/block_search"
 }
 
+func isRPCHeavyPath(r *http.Request) bool {
+	rawPath := r.URL.Path
+	if r.URL.RawPath != "" {
+		rawPath = r.URL.RawPath
+	}
+	return isHeavyRPCMethod(strings.TrimPrefix(cleanRPCPath(rawPath), "/"))
+}
+
 func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	clean := strings.ToLower(path.Clean("/" + r.URL.Path))
-	if clean == "/_health" {
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(h.guard.config().backendTimeout + h.guard.errWriteTimeout()))
+	}
+	rawPath := r.URL.Path
+	if r.URL.RawPath != "" {
+		rawPath = r.URL.RawPath
+	}
+	exactClean := strings.ToLower(path.Clean("/" + r.URL.Path))
+	if exactClean == "/_health" {
+		h.guard.setErrorWriteDeadline(w)
 		h.guard.serveHealth(w, r)
+		flushResponse(w)
 		return
 	}
 	if !h.guard.checkUARateLimit(w, r) {
 		return
 	}
-	if clean == "/websocket" {
+	if hasDotSegment(r.URL) {
+		h.guard.rpcChecked.Add(1)
+		h.guard.rpcBlocked.Add(1)
+		h.guard.countBlock(reasonParse, "rpc")
+		h.guard.setErrorWriteDeadline(w)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write(append(JSONRPCError(RPCVerdict{Reason: reasonParse}), '\n'))
+		flushResponse(w)
+		return
+	}
+	if cleanRPCPath(rawPath) == "/websocket" {
 		h.guard.serveWebSocket(w, r)
 		return
 	}
 	h.guard.rpcChecked.Add(1)
 
-	body, releaseBody, bodyStatus := h.guard.readBoundedBody(r)
+	reqBody, bodyStatus := h.guard.readBoundedBody(r)
 	if bodyStatus != 0 {
+		h.guard.setErrorWriteDeadline(w)
 		writeBodyReadError(w, bodyStatus)
+		flushResponse(w)
 		return
 	}
-	defer releaseBody()
+	defer reqBody.releaseAll()
 
 	uri := r.URL.RequestURI()
-	why, v := CheckRPC(true, r.Method, uri, r.Header.Get("Content-Type"), body)
+	why, v := CheckRPC(true, r.Method, uri, r.Header.Get("Content-Type"), reqBody.bytes())
 	if why != allow {
+		reqBody.releaseAll()
 		h.guard.rpcBlocked.Add(1)
 		h.guard.countBlock(why, "rpc")
+		h.guard.setErrorWriteDeadline(w)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(why.Status())
@@ -1297,20 +1453,26 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Reason = why
 		_, _ = w.Write(append(JSONRPCError(*v), '\n'))
+		flushResponse(w)
 		return
 	}
 
 	pp, ps := h.guard.resolvePool(r.Host)
 	if pp == nil || ps == nil {
+		reqBody.releaseAll()
+		h.guard.setErrorWriteDeadline(w)
 		http.Error(w, "no backend pool for host", http.StatusBadGateway)
+		flushResponse(w)
 		return
 	}
 
-	if !isGenuineCORSPreflight(r, body) || isRPCABCIPath(r) || isRPCSearchPath(r) {
-		isABCI, isCompute, invalidCompute, contracts := inspectRPCABCI(r, body, v)
+	if !isGenuineCORSPreflight(r, reqBody.bytes()) || isRPCABCIPath(r) || isRPCSearchPath(r) || isRPCHeavyPath(r) {
+		isABCI, isCompute, invalidCompute, contracts := inspectRPCABCI(r, reqBody.bytes(), v)
 		if invalidCompute {
+			reqBody.releaseAll()
 			h.guard.rpcBlocked.Add(1)
 			h.guard.countBlock(reasonParse, "rpc")
+			h.guard.setErrorWriteDeadline(w)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusBadRequest)
@@ -1319,40 +1481,52 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			v.Reason = reasonParse
 			_, _ = w.Write(append(JSONRPCError(*v), '\n'))
+			flushResponse(w)
 			return
 		}
 		if isABCI {
+			var releaseContract func()
 			computeCap := 0
 			if isCompute {
 				pc := ps.computeGate.getConfig()
-				if len(contracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
+				if pc.perContractMax > 0 || pc.perContractRPS > 0 {
+					if len(contracts) == 0 {
+						contracts = []string{syntheticUnknownContractBucket}
+					}
 					rel, ok := ps.computeGate.contracts.acquireMany(contracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
 					if !ok {
+						reqBody.releaseAll()
+						h.guard.setErrorWriteDeadline(w)
 						writeABCI429(w, v, "per-contract compute limit exceeded, retry")
+						flushResponse(w)
 						return
 					}
 					if rel != nil {
+						releaseContract = rel
 						defer rel()
 					}
 				}
 				computeCap = pc.perNodeMax
 			}
-			h.guard.serveGatedABCI(w, r, body, ps.abciGate, "rpc", computeCap, v)
+			h.guard.serveGatedABCI(w, r, reqBody, ps.abciGate, "rpc", computeCap, v, releaseContract)
 			return
 		}
-		if isRPCSearchPath(r) || (v != nil && v.HasSearch) {
-			h.guard.serveGatedABCI(w, r, body, ps.abciGate, "rpc", 0, v)
+		if isRPCSearchPath(r) || isRPCHeavyPath(r) || (v != nil && (v.HasSearch || v.HasHeavyRPC)) {
+			h.guard.serveGatedABCI(w, r, reqBody, ps.abciGate, "rpc", 0, v, nil)
 			return
 		}
 	}
 
 	backends := h.guard.pickRPCBackends(pp, 3)
 	if len(backends) == 0 {
+		reqBody.releaseAll()
+		h.guard.setErrorWriteDeadline(w)
 		http.Error(w, "no healthy RPC backend", http.StatusBadGateway)
+		flushResponse(w)
 		return
 	}
 
-	h.guard.proxyToBackend(w, r, body, backends, "rpc")
+	h.guard.proxyToBackendWithRelease(w, r, reqBody, backends, "rpc")
 }
 
 // ---- LCD handler ----------------------------------------------------------
@@ -1362,37 +1536,50 @@ type LCDHandler struct {
 }
 
 func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(h.guard.config().backendTimeout + h.guard.errWriteTimeout()))
+	}
 	cleanPath := strings.ToLower(path.Clean("/" + r.URL.Path))
 	if cleanPath == "/_health" {
+		h.guard.setErrorWriteDeadline(w)
 		h.guard.serveHealth(w, r)
+		flushResponse(w)
 		return
 	}
 	if !h.guard.checkUARateLimit(w, r) {
 		return
 	}
 
-	if strings.TrimSpace(r.Header.Get("X-HTTP-Method-Override")) != "" ||
+	if hasDotSegment(r.URL) ||
+		strings.TrimSpace(r.Header.Get("X-HTTP-Method-Override")) != "" ||
 		strings.TrimSpace(r.Header.Get("X-Method-Override")) != "" ||
 		strings.TrimSpace(r.Header.Get("X-Http-Method")) != "" {
 		h.guard.lcdBlocked.Add(1)
 		h.guard.countBlock(reasonParse, "lcd")
+		h.guard.setErrorWriteDeadline(w)
 		writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+		flushResponse(w)
 		return
 	}
 
-	body, releaseBody, bodyStatus := h.guard.readBoundedBody(r)
+	reqBody, bodyStatus := h.guard.readBoundedBody(r)
 	if bodyStatus != 0 {
+		h.guard.setErrorWriteDeadline(w)
 		writeBodyReadError(w, bodyStatus)
+		flushResponse(w)
 		return
 	}
-	defer releaseBody()
+	defer reqBody.releaseAll()
 
 	uri := r.URL.RequestURI()
-	why := CheckLCD(true, r.Method, uri, r.Header.Get("Content-Type"), body)
+	why := CheckLCD(true, r.Method, uri, r.Header.Get("Content-Type"), reqBody.bytes())
 	if why != allow {
+		reqBody.releaseAll()
 		h.guard.lcdBlocked.Add(1)
 		h.guard.countBlock(why, "lcd")
+		h.guard.setErrorWriteDeadline(w)
 		writeLCDError(w, why.Status(), string(why))
+		flushResponse(w)
 		return
 	}
 
@@ -1400,51 +1587,63 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	pp, ps := h.guard.resolvePool(r.Host)
 	if pp == nil || ps == nil {
+		reqBody.releaseAll()
+		h.guard.setErrorWriteDeadline(w)
 		http.Error(w, "no backend pool for host", http.StatusBadGateway)
+		flushResponse(w)
 		return
 	}
 
-	if !isGenuineCORSPreflight(r, body) {
+	if !isGenuineCORSPreflight(r, reqBody.bytes()) {
 		rawPath := r.URL.Path
 		if r.URL.RawPath != "" {
 			rawPath = r.URL.RawPath
 		}
 		if isComputePath(r.URL.Path) || (r.URL.RawPath != "" && isComputePath(r.URL.RawPath)) {
-			contract, invalid := extractContractAddress(rawPath, r.Header.Get("Content-Type"), body)
+			contract, invalid := extractContractAddress(rawPath, r.Header.Get("Content-Type"), reqBody.bytes())
 			if invalid {
+				reqBody.releaseAll()
 				h.guard.lcdBlocked.Add(1)
 				h.guard.countBlock(reasonParse, "lcd")
+				h.guard.setErrorWriteDeadline(w)
 				writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+				flushResponse(w)
 				return
 			}
-			ps.computeGate.ServeCompute(w, r, body, contract)
+			ps.computeGate.ServeComputeWithRelease(w, r, reqBody, contract)
 			return
 		}
 
-		isABCI, isCompute, invalidABCI, contracts := inspectLCDABCI(rawPath, r.URL.RawQuery, r.Header.Get("Content-Type"), body)
+		isABCI, isCompute, invalidABCI, contracts := inspectLCDABCI(rawPath, r.URL.RawQuery, r.Header.Get("Content-Type"), reqBody.bytes())
 		if invalidABCI {
+			reqBody.releaseAll()
 			h.guard.lcdBlocked.Add(1)
 			h.guard.countBlock(reasonParse, "lcd")
+			h.guard.setErrorWriteDeadline(w)
 			writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+			flushResponse(w)
 			return
 		}
 		if isCompute {
-			ps.computeGate.ServeComputeMany(w, r, body, contracts)
+			ps.computeGate.ServeComputeManyWithRelease(w, r, reqBody, contracts)
 			return
 		}
 		if isABCI || isGatedLCDListOrSearch(r.Method, rawPath, r.Header.Get("Content-Type")) {
-			h.guard.serveGatedABCI(w, r, body, ps.lcdABCIGate, "lcd", 0, nil)
+			h.guard.serveGatedABCI(w, r, reqBody, ps.lcdABCIGate, "lcd", 0, nil, nil)
 			return
 		}
 	}
 
 	backend := h.guard.pickLCDBackend(pp)
 	if backend == nil {
+		reqBody.releaseAll()
+		h.guard.setErrorWriteDeadline(w)
 		http.Error(w, "no healthy LCD backend", http.StatusBadGateway)
+		flushResponse(w)
 		return
 	}
 
-	h.guard.proxyToBackend(w, r, body, []*url.URL{backend}, "lcd")
+	h.guard.proxyToBackendWithRelease(w, r, reqBody, []*url.URL{backend}, "lcd")
 }
 
 // ---- shared proxy logic ---------------------------------------------------
@@ -1454,8 +1653,9 @@ var hopByHop = map[string]bool{
 	"Keep-Alive":          true,
 	"Proxy-Authenticate":  true,
 	"Proxy-Authorization": true,
+	"Proxy-Connection":    true,
 	"Te":                  true,
-	"Trailers":            true,
+	"Trailer":             true,
 	"Transfer-Encoding":   true,
 	"Upgrade":             true,
 }
@@ -1482,10 +1682,33 @@ func joinPath(base, suffix string) string {
 }
 
 func (g *Guard) proxyToBackend(w http.ResponseWriter, r *http.Request, body []byte, backends []*url.URL, kind string) {
-	g.proxyToBackendWithTimeout(w, r, body, backends, kind, g.config().backendTimeout)
+	g.proxyToBackendWithTimeoutAndRelease(w, r, &boundedBody{data: body}, backends, kind, g.config().backendTimeout)
+}
+
+func (g *Guard) proxyToBackendWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, backends []*url.URL, kind string) {
+	g.proxyToBackendWithTimeoutAndRelease(w, r, reqBody, backends, kind, g.config().backendTimeout)
 }
 
 func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request, body []byte, backends []*url.URL, kind string, timeout time.Duration) (served bool, canceled bool) {
+	return g.proxyToBackendWithTimeoutAndRelease(w, r, &boundedBody{data: body}, backends, kind, timeout)
+}
+
+func (g *Guard) proxyToBackendWithTimeoutAndRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, backends []*url.URL, kind string, timeout time.Duration) (served bool, canceled bool) {
+	if hasDotSegment(r.URL) {
+		reqBody.releaseAll()
+		g.setErrorWriteDeadline(w)
+		if kind == "lcd" {
+			writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(append(JSONRPCError(RPCVerdict{Reason: reasonParse}), '\n'))
+		}
+		flushResponse(w)
+		return false, false
+	}
+
 	var client *http.Client
 	if kind == "rpc" {
 		client = g.rpcClient
@@ -1500,7 +1723,6 @@ func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request
 	defer cancel()
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(timeout))
-		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	}
 
 	var lastErr error
@@ -1512,10 +1734,12 @@ func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request
 			target.RawPath = joinPath(backend.Path, r.URL.RawPath)
 		}
 
-		outReq, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(body))
+		bodyBytes := reqBody.bytes()
+		outReq, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(bodyBytes))
 		if err != nil {
+			bodyBytes = nil
 			lastErr = err
-			continue
+			break
 		}
 		for k, vs := range r.Header {
 			if strings.EqualFold(k, "Host") {
@@ -1525,7 +1749,8 @@ func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request
 		}
 		stripHopByHop(outReq.Header)
 		outReq.Host = r.Host
-		outReq.ContentLength = int64(len(body))
+		outReq.ContentLength = int64(len(bodyBytes))
+		bodyBytes = nil
 
 		resp, err := client.Do(outReq)
 		if err != nil {
@@ -1536,11 +1761,9 @@ func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request
 				} else {
 					g.markLCDDialFailed(backend.String())
 				}
+				continue
 			}
-			if r.Context().Err() != nil {
-				break
-			}
-			continue
+			break
 		}
 
 		respHdr := make(http.Header, len(resp.Header))
@@ -1553,20 +1776,28 @@ func (g *Guard) proxyToBackendWithTimeout(w http.ResponseWriter, r *http.Request
 		}
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
+		flushResponse(w)
 		resp.Body.Close()
+		outReq = nil
+		resp.Request = nil
+		reqBody.releaseAll()
 		return true, false
 	}
 
+	reqBody.releaseAll()
 	if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 		w.WriteHeader(499)
 		return false, true
 	}
+	g.setErrorWriteDeadline(w)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		http.Error(w, "backend timeout", http.StatusGatewayTimeout)
+		flushResponse(w)
 		return false, false
 	}
 	g.logf("proxy %s: all backends failed: %v", kind, lastErr)
 	http.Error(w, "backend error", http.StatusBadGateway)
+	flushResponse(w)
 	return false, false
 }
 

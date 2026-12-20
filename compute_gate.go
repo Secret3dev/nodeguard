@@ -12,11 +12,9 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
 	"math/rand/v2"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"path"
 	"sort"
@@ -226,6 +224,7 @@ type gateGrant struct {
 type gateWaiter struct {
 	ch         chan gateGrant
 	elem       *list.Element
+	clientIP   string
 	capLimit   int
 	computeCap int
 	exclude    map[string]bool
@@ -249,6 +248,7 @@ type nodeGate struct {
 	active   []*gatedBackend
 	all      map[string]*gatedBackend
 	queue    *list.List
+	perIP    map[string]int
 	localSeq uint64
 
 	rejected429 atomic.Uint64
@@ -261,6 +261,7 @@ func newNodeGate(lim gateLimits, hostPool *computeHostPool) *nodeGate {
 		limits:   lim,
 		all:      map[string]*gatedBackend{},
 		queue:    list.New(),
+		perIP:    map[string]int{},
 	}
 	if hostPool != nil {
 		hostPool.register(ng)
@@ -420,6 +421,31 @@ func (ng *nodeGate) pickLocked(capLimit, computeCap int, exclude map[string]bool
 	return best
 }
 
+func (ng *nodeGate) perIPCapLocked(capLimit, computeCap int) int {
+	healthy := ng.healthyLocked()
+	effPerNode := ng.effectiveCapLocked(capLimit)
+	if computeCap > 0 && computeCap < effPerNode {
+		effPerNode = computeCap
+	}
+	totalCap := healthy*effPerNode + ng.limits.queueMax
+	ipCap := totalCap / 4
+	if ipCap < 1 {
+		ipCap = 1
+	}
+	return ipCap
+}
+
+func (ng *nodeGate) decPerIPLocked(ip string) {
+	if ip == "" {
+		return
+	}
+	if cur := ng.perIP[ip] - 1; cur <= 0 {
+		delete(ng.perIP, ip)
+	} else {
+		ng.perIP[ip] = cur
+	}
+}
+
 func (ng *nodeGate) failUnavailableWaitersLocked() bool {
 	if ng.queue.Len() == 0 {
 		return false
@@ -431,6 +457,7 @@ func (ng *nodeGate) failUnavailableWaitersLocked() bool {
 		if ng.healthyForLocked(w.exclude, w.pinKey) == 0 {
 			ng.queue.Remove(e)
 			w.elem = nil
+			ng.decPerIPLocked(w.clientIP)
 			w.ch <- gateGrant{status: http.StatusServiceUnavailable}
 			ng.rejected503.Add(1)
 			removed = true
@@ -495,24 +522,24 @@ func (ng *nodeGate) dispatchLocked() {
 	}
 }
 
-func (ng *nodeGate) acquire(ctx context.Context) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, 0, 0, nil, "")
+func (ng *nodeGate) acquire(ctx context.Context, clientIP string) (*gatedBackend, int) {
+	return ng.acquireWithOptions(ctx, clientIP, 0, 0, nil, "")
 }
 
-func (ng *nodeGate) acquireExcluding(ctx context.Context, capLimit int, exclude map[string]bool) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, capLimit, 0, exclude, "")
+func (ng *nodeGate) acquireExcluding(ctx context.Context, clientIP string, capLimit int, exclude map[string]bool) (*gatedBackend, int) {
+	return ng.acquireWithOptions(ctx, clientIP, capLimit, 0, exclude, "")
 }
 
-func (ng *nodeGate) acquireExcludingCompute(ctx context.Context, computeCap int, exclude map[string]bool) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, 0, computeCap, exclude, "")
+func (ng *nodeGate) acquireExcludingCompute(ctx context.Context, clientIP string, computeCap int, exclude map[string]bool) (*gatedBackend, int) {
+	return ng.acquireWithOptions(ctx, clientIP, 0, computeCap, exclude, "")
 }
 
-func (ng *nodeGate) acquireForBackend(ctx context.Context, pinKey string, capLimit int) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, capLimit, 0, nil, pinKey)
+func (ng *nodeGate) acquireForBackend(ctx context.Context, clientIP, pinKey string, capLimit int) (*gatedBackend, int) {
+	return ng.acquireWithOptions(ctx, clientIP, capLimit, 0, nil, pinKey)
 }
 
-func (ng *nodeGate) acquireForBackendCompute(ctx context.Context, pinKey string, computeCap int) (*gatedBackend, int) {
-	return ng.acquireWithOptions(ctx, 0, computeCap, nil, pinKey)
+func (ng *nodeGate) acquireForBackendCompute(ctx context.Context, clientIP, pinKey string, computeCap int) (*gatedBackend, int) {
+	return ng.acquireWithOptions(ctx, clientIP, 0, computeCap, nil, pinKey)
 }
 
 func (ng *nodeGate) hasBlockingWaiterLocked(isCompute bool) bool {
@@ -525,17 +552,25 @@ func (ng *nodeGate) hasBlockingWaiterLocked(isCompute bool) bool {
 	return false
 }
 
-func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit, computeCap int, exclude map[string]bool, pinKey string) (*gatedBackend, int) {
+func (ng *nodeGate) acquireWithOptions(ctx context.Context, clientIP string, capLimit, computeCap int, exclude map[string]bool, pinKey string) (*gatedBackend, int) {
 	ng.lock()
 	if ng.healthyForLocked(exclude, pinKey) == 0 {
 		ng.unlock()
 		ng.rejected503.Add(1)
 		return nil, http.StatusServiceUnavailable
 	}
+	if clientIP != "" && ng.perIP[clientIP] >= ng.perIPCapLocked(capLimit, computeCap) {
+		ng.unlock()
+		ng.rejected429.Add(1)
+		return nil, http.StatusTooManyRequests
+	}
 	isCompute := computeCap > 0
 	if !ng.hasBlockingWaiterLocked(isCompute) || pinKey != "" || len(exclude) > 0 {
 		if b := ng.pickLocked(capLimit, computeCap, exclude, pinKey); b != nil {
 			b.inFlight++
+			if clientIP != "" {
+				ng.perIP[clientIP]++
+			}
 			if isCompute && ng.hostPool != nil {
 				ng.hostPool.incLocked(b.host)
 			}
@@ -557,11 +592,15 @@ func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit, computeCap
 	}
 	w := &gateWaiter{
 		ch:         make(chan gateGrant, 1),
+		clientIP:   clientIP,
 		capLimit:   capLimit,
 		computeCap: computeCap,
 		exclude:    exclCopy,
 		pinKey:     pinKey,
 		seq:        ng.nextSeqLocked(),
+	}
+	if clientIP != "" {
+		ng.perIP[clientIP]++
 	}
 	w.elem = ng.queue.PushBack(w)
 	wait := ng.limits.queueTimeout
@@ -582,6 +621,7 @@ func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit, computeCap
 	if w.elem != nil {
 		ng.queue.Remove(w.elem)
 		w.elem = nil
+		ng.decPerIPLocked(clientIP)
 		ng.unlock()
 		if status == http.StatusTooManyRequests {
 			ng.rejected429.Add(1)
@@ -591,22 +631,23 @@ func (ng *nodeGate) acquireWithOptions(ctx context.Context, capLimit, computeCap
 	ng.unlock()
 	gr := <-w.ch
 	if gr.b != nil && status == 499 {
-		ng.releaseWithCompute(gr.b, isCompute)
+		ng.releaseWithCompute(gr.b, isCompute, clientIP)
 		return nil, 499
 	}
 	return gr.b, gr.status
 }
 
-func (ng *nodeGate) release(b *gatedBackend) {
-	ng.releaseWithCompute(b, false)
+func (ng *nodeGate) release(b *gatedBackend, clientIP string) {
+	ng.releaseWithCompute(b, false, clientIP)
 }
 
-func (ng *nodeGate) releaseWithCompute(b *gatedBackend, isCompute bool) {
+func (ng *nodeGate) releaseWithCompute(b *gatedBackend, isCompute bool, clientIP string) {
 	ng.lock()
 	b.inFlight--
 	if b.inFlight < 0 {
 		b.inFlight = 0
 	}
+	ng.decPerIPLocked(clientIP)
 	if isCompute && ng.hostPool != nil {
 		ng.hostPool.decLocked(b.host)
 	}
@@ -715,46 +756,6 @@ func (ng *nodeGate) snapshot() GateSnapshot {
 
 // ---- ComputeGate (LCD compute paths + per-contract limiter) ----------------
 
-type ctxKeyType struct{}
-
-var ctxKey = ctxKeyType{}
-
-type proxyState struct {
-	b         *gatedBackend
-	clientCtx context.Context
-	bgCtx     context.Context
-	failed    bool
-	canRetry  bool
-	retryable bool
-}
-
-// drainOnCancelBody wraps an upstream response body so that if a downstream
-// client disconnects mid-response, closing the body drains remaining upstream
-// bytes until EOF or the bounded backend context expires before the gate slot
-// is released.
-type drainOnCancelBody struct {
-	io.ReadCloser
-	clientCtx context.Context
-	bgCtx     context.Context
-	done      bool
-}
-
-func (d *drainOnCancelBody) Read(p []byte) (int, error) {
-	n, err := d.ReadCloser.Read(p)
-	if err != nil {
-		d.done = true
-	}
-	return n, err
-}
-
-func (d *drainOnCancelBody) Close() error {
-	if !d.done && d.clientCtx != nil && d.clientCtx.Err() != nil && (d.bgCtx == nil || d.bgCtx.Err() == nil) {
-		_, _ = io.Copy(io.Discard, d.ReadCloser)
-		d.done = true
-	}
-	return d.ReadCloser.Close()
-}
-
 // ComputeGate is the bounded concurrency + per-contract gate for LCD compute queries.
 type ComputeGate struct {
 	guard    *Guard
@@ -765,7 +766,7 @@ type ComputeGate struct {
 
 	ng        *nodeGate
 	contracts *contractLimiter
-	proxy     *httputil.ReverseProxy
+	client    *http.Client
 }
 
 func newComputeGate(g *Guard, poolName string, pc parsedCompute) *ComputeGate {
@@ -796,25 +797,11 @@ func newComputeGate(g *Guard, poolName string, pc parsedCompute) *ComputeGate {
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
-	cg.proxy = &httputil.ReverseProxy{
-		Rewrite:       cg.rewrite,
-		Transport:     transport,
-		FlushInterval: 100 * time.Millisecond,
-		ModifyResponse: func(resp *http.Response) error {
-			stripHopByHop(resp.Header)
-			if resp.Request != nil {
-				if st, ok := resp.Request.Context().Value(ctxKey).(*proxyState); ok && resp.Body != nil {
-					resp.Body = &drainOnCancelBody{
-						ReadCloser: resp.Body,
-						clientCtx:  st.clientCtx,
-						bgCtx:      st.bgCtx,
-					}
-				}
-			}
-			return nil
+	cg.client = &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
-		ErrorHandler: cg.proxyError,
-		ErrorLog:     log.New(io.Discard, "", 0),
 	}
 	return cg
 }
@@ -850,114 +837,343 @@ func (cg *ComputeGate) getConfig() parsedCompute {
 	return pc
 }
 
-func (cg *ComputeGate) rewrite(pr *httputil.ProxyRequest) {
-	st := pr.In.Context().Value(ctxKey).(*proxyState)
-	pr.SetURL(st.b.target)
-	pr.Out.URL.Path = joinPath(st.b.target.Path, pr.In.URL.Path)
-	if _, err := url.ParseQuery(pr.In.URL.RawQuery); err == nil {
-		pr.Out.URL.RawQuery = pr.In.URL.RawQuery
-	}
-	pr.Out.Host = pr.In.Host
-	for k, v := range pr.In.Header {
-		if strings.HasPrefix(k, "X-Forwarded-") || k == "Forwarded" || k == "X-Real-Ip" {
-			pr.Out.Header[k] = append([]string(nil), v...)
+func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, b *gatedBackend, clientIP string, timeout time.Duration, canRetry bool, releaseContract func()) (served, retryable bool) {
+	slotReleased := false
+	releaseSlot := func() {
+		if !slotReleased {
+			slotReleased = true
+			cg.ng.releaseWithCompute(b, true, clientIP)
 		}
 	}
-	stripHopByHop(pr.Out.Header)
-}
+	defer releaseSlot()
 
-func (cg *ComputeGate) proxyError(w http.ResponseWriter, r *http.Request, err error) {
-	st := r.Context().Value(ctxKey).(*proxyState)
-	st.failed = true
-	if isDialError(err) && st.canRetry && st.clientCtx.Err() == nil {
-		st.b.errors.Add(1)
-		st.retryable = true
-		return
+	if hasDotSegment(r.URL) {
+		releaseSlot()
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		cg.guard.setErrorWriteDeadline(w)
+		writeLCDError(w, http.StatusBadRequest, string(reasonParse))
+		flushResponse(w)
+		return false, false
 	}
-	switch {
-	case st.clientCtx.Err() != nil && !errors.Is(st.clientCtx.Err(), context.DeadlineExceeded):
-		st.b.canceled.Add(1)
-		w.WriteHeader(499)
-	case errors.Is(st.bgCtx.Err(), context.DeadlineExceeded):
-		st.b.errors.Add(1)
-		http.Error(w, "compute backend timeout", http.StatusGatewayTimeout)
-	default:
-		st.b.errors.Add(1)
-		http.Error(w, "compute backend error", http.StatusBadGateway)
-	}
-}
 
-func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Request, body []byte, b *gatedBackend, timeout time.Duration, canRetry bool) (served, retryable bool) {
-	defer cg.ng.releaseWithCompute(b, true)
+	replyLimit := defaultMaxInflightReplyBytes
+	if cg.guard != nil {
+		if l := cg.guard.config().maxInflightReplyBytes; l > 0 {
+			replyLimit = l
+		}
+	}
+	replyIPLimit := perIPReplyLimit(replyLimit)
+
 	// Decouple upstream execution from client disconnect so dropping a client
 	// connection cannot free the compute slot while the backend keeps running.
 	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
 	defer cancel()
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetWriteDeadline(time.Now().Add(timeout + 5*time.Second))
-		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+
+	target := *b.target
+	target.Path = joinPath(b.target.Path, r.URL.Path)
+	if r.URL.RawPath != "" {
+		target.RawPath = joinPath(b.target.Path, r.URL.RawPath)
 	}
-	st := &proxyState{b: b, clientCtx: r.Context(), bgCtx: bgCtx, canRetry: canRetry}
-	reqCopy := r.WithContext(context.WithValue(bgCtx, ctxKey, st))
-	reqCopy.Body = io.NopCloser(bytes.NewReader(body))
-	reqCopy.ContentLength = int64(len(body))
-	cg.proxy.ServeHTTP(w, reqCopy)
-	if !st.failed && st.clientCtx.Err() != nil && !errors.Is(st.clientCtx.Err(), context.DeadlineExceeded) {
-		b.canceled.Add(1)
+	if _, err := url.ParseQuery(r.URL.RawQuery); err == nil {
+		target.RawQuery = r.URL.RawQuery
+	}
+
+	bodyBytes := reqBody.bytes()
+	outReq, err := http.NewRequestWithContext(bgCtx, r.Method, target.String(), bytes.NewReader(bodyBytes))
+	if err != nil {
+		bodyBytes = nil
+		cancel()
+		releaseSlot()
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		b.errors.Add(1)
+		cg.guard.setErrorWriteDeadline(w)
+		http.Error(w, "compute backend error", http.StatusBadGateway)
+		flushResponse(w)
 		return false, false
 	}
-	return !st.failed, st.retryable
+	for k, vs := range r.Header {
+		if strings.EqualFold(k, "Host") {
+			continue
+		}
+		outReq.Header[k] = append([]string(nil), vs...)
+	}
+	stripHopByHop(outReq.Header)
+	outReq.Host = r.Host
+	outReq.ContentLength = int64(len(bodyBytes))
+	bodyBytes = nil
+
+	resp, err := cg.client.Do(outReq)
+	outReq = nil
+	if err != nil {
+		cancel()
+		releaseSlot()
+		if isDialError(err) && canRetry && r.Context().Err() == nil {
+			b.errors.Add(1)
+			return false, true
+		}
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			b.canceled.Add(1)
+			w.WriteHeader(499)
+			return false, false
+		}
+		b.errors.Add(1)
+		cg.guard.setErrorWriteDeadline(w)
+		if errors.Is(bgCtx.Err(), context.DeadlineExceeded) {
+			http.Error(w, "compute backend timeout", http.StatusGatewayTimeout)
+			flushResponse(w)
+			return false, false
+		}
+		http.Error(w, "compute backend error", http.StatusBadGateway)
+		flushResponse(w)
+		return false, false
+	}
+	resp.Request = nil
+
+	// If the client already hung up while the backend was executing, drain
+	// the upstream body until EOF/timeout before releasing the compute slot.
+	if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		cancel()
+		releaseSlot()
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		b.canceled.Add(1)
+		w.WriteHeader(499)
+		return false, false
+	}
+
+	// Buffer up to maxABCIResponseBytes against replyBudget so compute and
+	// per-contract slots are released before writing to potentially slow clients.
+	var (
+		buf          []byte
+		heldReply    int64
+		readErr      error
+		budgetDenied bool
+	)
+	releaseReply := func() {
+		if heldReply > 0 && cg.guard != nil {
+			cg.guard.replyBudget.release(clientIP, heldReply)
+			heldReply = 0
+		}
+	}
+	defer releaseReply()
+
+	var chunk [bodyReadChunkBytes]byte
+	lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
+	for {
+		n, rerr := lr.Read(chunk[:])
+		if n > 0 {
+			if cg.guard != nil && !cg.guard.replyBudget.tryAcquire(clientIP, int64(n), replyLimit, replyIPLimit) {
+				budgetDenied = true
+				break
+			}
+			heldReply += int64(n)
+			buf = append(buf, chunk[:n]...)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			readErr = rerr
+			break
+		}
+	}
+
+	if budgetDenied {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		cancel()
+		releaseSlot()
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		releaseReply()
+		cg.guard.setErrorWriteDeadline(w)
+		writeReplyBudget503(w)
+		flushResponse(w)
+		return false, false
+	}
+
+	if readErr != nil {
+		resp.Body.Close()
+		cancel()
+		releaseSlot()
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		releaseReply()
+		if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			b.canceled.Add(1)
+			w.WriteHeader(499)
+			return false, false
+		}
+		b.errors.Add(1)
+		cg.guard.setErrorWriteDeadline(w)
+		if errors.Is(bgCtx.Err(), context.DeadlineExceeded) {
+			http.Error(w, "compute backend timeout", http.StatusGatewayTimeout)
+			flushResponse(w)
+			return false, false
+		}
+		http.Error(w, "compute backend error", http.StatusBadGateway)
+		flushResponse(w)
+		return false, false
+	}
+
+	if len(buf) > maxABCIResponseBytes {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		cancel()
+		releaseSlot()
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		buf = nil
+		releaseReply()
+		b.errors.Add(1)
+		cg.guard.setErrorWriteDeadline(w)
+		http.Error(w, "compute response too large", http.StatusBadGateway)
+		flushResponse(w)
+		return false, false
+	}
+
+	resp.Body.Close()
+	cancel()
+	releaseSlot()
+	if releaseContract != nil {
+		releaseContract()
+	}
+	reqBody.releaseAll()
+
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	respHdr := make(http.Header, len(resp.Header))
+	for k, vs := range resp.Header {
+		respHdr[k] = append([]string(nil), vs...)
+	}
+	stripHopByHop(respHdr)
+	for k, vs := range respHdr {
+		w.Header()[k] = vs
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(buf)
+	flushResponse(w)
+	buf = nil
+	releaseReply()
+	return true, false
 }
 
 // ServeCompute handles a compute query, enforcing optional per-contract limits
 // before acquiring a per-node backend slot, with dial-error failover across
 // healthy peers.
 func (cg *ComputeGate) ServeCompute(w http.ResponseWriter, r *http.Request, body []byte, contract string) {
+	cg.ServeComputeWithRelease(w, r, &boundedBody{data: body}, contract)
+}
+
+func (cg *ComputeGate) ServeComputeWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, contract string) {
 	if contract == "" {
-		cg.ServeComputeMany(w, r, body, nil)
+		cg.ServeComputeManyWithRelease(w, r, reqBody, nil)
 		return
 	}
-	cg.ServeComputeMany(w, r, body, []string{contract})
+	cg.ServeComputeManyWithRelease(w, r, reqBody, []string{contract})
 }
 
 // ServeComputeMany handles a compute query with one or more contract/bucket keys.
 func (cg *ComputeGate) ServeComputeMany(w http.ResponseWriter, r *http.Request, body []byte, contracts []string) {
+	cg.ServeComputeManyWithRelease(w, r, &boundedBody{data: body}, contracts)
+}
+
+func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, contracts []string) {
 	pc := cg.getConfig()
-	if len(contracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
-		releaseContract, ok := cg.contracts.acquireMany(contracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
-		if !ok {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "per-contract compute limit exceeded, retry", http.StatusTooManyRequests)
+	clientIP := ""
+	if cg.guard != nil {
+		clientIP = cg.guard.clientIP(r)
+		replyLimit := cg.guard.config().maxInflightReplyBytes
+		if replyLimit <= 0 {
+			replyLimit = defaultMaxInflightReplyBytes
+		}
+		replyIPLimit := perIPReplyLimit(replyLimit)
+		if cg.guard.replyBudget.exhausted(clientIP, replyLimit, replyIPLimit) {
+			reqBody.releaseAll()
+			cg.guard.setErrorWriteDeadline(w)
+			writeReplyBudget503(w)
+			flushResponse(w)
 			return
 		}
-		if releaseContract != nil {
-			defer releaseContract()
+	}
+
+	var releaseContract func()
+	if pc.perContractMax > 0 || pc.perContractRPS > 0 {
+		if len(contracts) == 0 {
+			contracts = []string{syntheticUnknownContractBucket}
+		}
+		rel, ok := cg.contracts.acquireMany(contracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
+		if !ok {
+			reqBody.releaseAll()
+			cg.guard.setErrorWriteDeadline(w)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "per-contract compute limit exceeded, retry", http.StatusTooManyRequests)
+			flushResponse(w)
+			return
+		}
+		if rel != nil {
+			releaseContract = rel
+			defer rel()
 		}
 	}
 
 	var exclude map[string]bool
 	hadDialFail := false
 	for attempt := 0; attempt < maxDialFailoverTries; attempt++ {
-		b, status := cg.ng.acquireExcludingCompute(r.Context(), pc.perNodeMax, exclude)
+		b, status := cg.ng.acquireExcludingCompute(r.Context(), clientIP, pc.perNodeMax, exclude)
 		switch status {
 		case 0:
 		case http.StatusTooManyRequests:
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
+			cg.guard.setErrorWriteDeadline(w)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "compute queue full, retry", http.StatusTooManyRequests)
+			flushResponse(w)
 			return
 		case http.StatusServiceUnavailable:
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
+			cg.guard.setErrorWriteDeadline(w)
 			if hadDialFail {
 				http.Error(w, "compute backend error", http.StatusBadGateway)
+				flushResponse(w)
 				return
 			}
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "no healthy compute backend", http.StatusServiceUnavailable)
+			flushResponse(w)
 			return
 		default:
 			return
 		}
 
-		served, retryable := cg.serveComputeAttempt(w, r, body, b, pc.backendTimeout, attempt < maxDialFailoverTries-1)
+		served, retryable := cg.serveComputeAttempt(w, r, reqBody, b, clientIP, pc.backendTimeout, attempt < maxDialFailoverTries-1, releaseContract)
 		if retryable {
 			hadDialFail = true
 			cg.guard.markLCDDialFailed(b.key)
@@ -1088,32 +1304,32 @@ func (ag *ABCIGate) backendTimeout() time.Duration {
 	return t
 }
 
-func (ag *ABCIGate) acquire(ctx context.Context) (*gatedBackend, int) {
-	return ag.ng.acquire(ctx)
+func (ag *ABCIGate) acquire(ctx context.Context, clientIP string) (*gatedBackend, int) {
+	return ag.ng.acquire(ctx, clientIP)
 }
 
-func (ag *ABCIGate) acquireExcluding(ctx context.Context, capLimit int, exclude map[string]bool) (*gatedBackend, int) {
-	return ag.ng.acquireExcluding(ctx, capLimit, exclude)
+func (ag *ABCIGate) acquireExcluding(ctx context.Context, clientIP string, capLimit int, exclude map[string]bool) (*gatedBackend, int) {
+	return ag.ng.acquireExcluding(ctx, clientIP, capLimit, exclude)
 }
 
-func (ag *ABCIGate) acquireExcludingCompute(ctx context.Context, computeCap int, exclude map[string]bool) (*gatedBackend, int) {
-	return ag.ng.acquireExcludingCompute(ctx, computeCap, exclude)
+func (ag *ABCIGate) acquireExcludingCompute(ctx context.Context, clientIP string, computeCap int, exclude map[string]bool) (*gatedBackend, int) {
+	return ag.ng.acquireExcludingCompute(ctx, clientIP, computeCap, exclude)
 }
 
-func (ag *ABCIGate) acquireForBackend(ctx context.Context, pinKey string, capLimit int) (*gatedBackend, int) {
-	return ag.ng.acquireForBackend(ctx, pinKey, capLimit)
+func (ag *ABCIGate) acquireForBackend(ctx context.Context, clientIP, pinKey string, capLimit int) (*gatedBackend, int) {
+	return ag.ng.acquireForBackend(ctx, clientIP, pinKey, capLimit)
 }
 
-func (ag *ABCIGate) acquireForBackendCompute(ctx context.Context, pinKey string, computeCap int) (*gatedBackend, int) {
-	return ag.ng.acquireForBackendCompute(ctx, pinKey, computeCap)
+func (ag *ABCIGate) acquireForBackendCompute(ctx context.Context, clientIP, pinKey string, computeCap int) (*gatedBackend, int) {
+	return ag.ng.acquireForBackendCompute(ctx, clientIP, pinKey, computeCap)
 }
 
-func (ag *ABCIGate) release(b *gatedBackend) {
-	ag.ng.release(b)
+func (ag *ABCIGate) release(b *gatedBackend, clientIP string) {
+	ag.ng.release(b, clientIP)
 }
 
-func (ag *ABCIGate) releaseCompute(b *gatedBackend, isCompute bool) {
-	ag.ng.releaseWithCompute(b, isCompute)
+func (ag *ABCIGate) releaseCompute(b *gatedBackend, isCompute bool, clientIP string) {
+	ag.ng.releaseWithCompute(b, isCompute, clientIP)
 }
 
 func (ag *ABCIGate) snapshot() GateSnapshot {

@@ -19,7 +19,7 @@ A small, zero-dependency Go reverse-proxy guard that sits between your existing 
 
 ## Quick start
 
-Requires Go 1.22+ (stdlib only, no external dependencies).
+Requires Go 1.24+ (stdlib only, no external dependencies).
 
 ```bash
 make build

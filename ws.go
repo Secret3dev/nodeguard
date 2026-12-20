@@ -28,20 +28,22 @@ import (
 )
 
 const (
-	wsGUID               = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsNoncePrefix        = "__ng_abci_"
-	maxExpiredWSNonces   = 16
-	maxWSMessage         = 1 << 20
-	defaultPingInterval  = 45 * time.Second
-	opContinue           = 0x0
-	opText               = 0x1
-	opBinary             = 0x2
-	opClose              = 0x8
-	opPing               = 0x9
-	opPong               = 0xA
-	closeProtocol        = 1002
-	closePolicyViolation = 1008
-	closeTooBig          = 1009
+	wsGUID                  = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsNoncePrefix           = "__ng_abci_"
+	maxExpiredWSNonces      = 16
+	maxWSMessage            = 1 << 20
+	defaultPingInterval     = 45 * time.Second
+	defaultWSMsgReadTimeout = 30 * time.Second
+	opContinue              = 0x0
+	opText                  = 0x1
+	opBinary                = 0x2
+	opClose                 = 0x8
+	opPing                  = 0x9
+	opPong                  = 0xA
+	closeProtocol           = 1002
+	closePolicyViolation    = 1008
+	closeTooBig             = 1009
+	closeTryAgainLater      = 1013
 )
 
 type wsFrame struct {
@@ -351,23 +353,29 @@ func (g *Guard) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	if g.wsAppIdle > 0 {
 		appIdle = g.wsAppIdle
 	}
+	msgReadTimeout := defaultWSMsgReadTimeout
+	if d := time.Duration(g.wsMsgReadTimeout.Load()); d > 0 {
+		msgReadTimeout = d
+	}
 	now := time.Now()
 	s := &wsSession{
-		g:            g,
-		ps:           ps,
-		backendKey:   backendKey,
-		client:       conn,
-		clientR:      brw.Reader,
-		up:           up,
-		upR:          upBR,
-		idle:         g.wsIdle,
-		appIdle:      appIdle,
-		pingInterval: pingInterval,
-		frameRPS:     cfg.wsMsgsPerSec,
-		frameBurst:   cfg.wsMsgsBurst,
-		frameTokens:  float64(cfg.wsMsgsBurst),
-		frameRefill:  now,
-		stop:         make(chan struct{}),
+		g:              g,
+		ps:             ps,
+		backendKey:     backendKey,
+		clientIP:       ip,
+		client:         conn,
+		clientR:        brw.Reader,
+		up:             up,
+		upR:            upBR,
+		idle:           g.wsIdle,
+		appIdle:        appIdle,
+		msgReadTimeout: msgReadTimeout,
+		pingInterval:   pingInterval,
+		frameRPS:       cfg.wsMsgsPerSec,
+		frameBurst:     cfg.wsMsgsBurst,
+		frameTokens:    float64(cfg.wsMsgsBurst),
+		frameRefill:    now,
+		stop:           make(chan struct{}),
 	}
 	s.lastActivity.Store(now.UnixNano())
 	s.lastAppActivity.Store(now.UnixNano())
@@ -488,16 +496,18 @@ type wsPendingABCI struct {
 }
 
 type wsSession struct {
-	g            *Guard
-	ps           *poolState
-	backendKey   string
-	client       net.Conn
-	clientR      *bufio.Reader
-	up           net.Conn
-	upR          *bufio.Reader
-	idle         time.Duration
-	appIdle      time.Duration
-	pingInterval time.Duration
+	g              *Guard
+	ps             *poolState
+	backendKey     string
+	clientIP       string
+	client         net.Conn
+	clientR        *bufio.Reader
+	up             net.Conn
+	upR            *bufio.Reader
+	idle           time.Duration
+	appIdle        time.Duration
+	msgReadTimeout time.Duration
+	pingInterval   time.Duration
 
 	frameRPS    float64
 	frameBurst  int
@@ -961,7 +971,7 @@ func parseCanonicalWSGatedRPC(msg []byte) (origID json.RawMessage, jsonrpcVer, m
 				return nil, "", "", nil, false
 			}
 			lm := strings.ToLower(strings.TrimSpace(m))
-			if lm != "abci_query" && lm != "tx_search" && lm != "block_search" {
+			if lm != "abci_query" && lm != "tx_search" && lm != "block_search" && !isHeavyRPCMethod(lm) {
 				return nil, "", "", nil, false
 			}
 			method = lm
@@ -1639,18 +1649,52 @@ func (s *wsSession) failClient(code int, reason string) {
 
 func (s *wsSession) clientToNode() {
 	var (
-		msgOp  byte
-		msg    []byte
-		inMsg  bool
-		closed bool
+		msgOp       byte
+		msg         []byte
+		inMsg       bool
+		closed      bool
+		heldBody    int64
+		msgDeadline time.Time
+		chunk       [bodyReadChunkBytes]byte
 	)
+	releaseMsg := func() {
+		if heldBody > 0 {
+			s.g.bodyBudget.release(s.clientIP, heldBody)
+			heldBody = 0
+		}
+		msg = nil
+	}
+	defer releaseMsg()
+
+	msgTimeout := s.msgReadTimeout
+	if msgTimeout <= 0 {
+		msgTimeout = defaultWSMsgReadTimeout
+	}
+
+	clampDeadline := func(now time.Time, capDL time.Time) time.Time {
+		dl := s.nextReadDeadline(now)
+		if !capDL.IsZero() && (dl.IsZero() || capDL.Before(dl)) {
+			dl = capDL
+		}
+		return dl
+	}
+
 	for {
-		if dl := s.nextReadDeadline(time.Now()); !dl.IsZero() {
+		now := time.Now()
+		var hdrCap time.Time
+		if inMsg {
+			hdrCap = msgDeadline
+		}
+		if dl := clampDeadline(now, hdrCap); !dl.IsZero() {
 			_ = s.client.SetReadDeadline(dl)
 		}
 		f, err := readFrameHeader(s.clientR)
 		if err != nil {
 			if isTimeoutErr(err) {
+				if inMsg && !msgDeadline.IsZero() && !time.Now().Before(msgDeadline) {
+					s.failClient(closePolicyViolation, "message read timeout")
+					return
+				}
 				if s.appIdleExpired() {
 					s.failClient(closePolicyViolation, "idle timeout")
 					return
@@ -1693,14 +1737,24 @@ func (s *wsSession) clientToNode() {
 			s.failClient(closeTooBig, "message too big")
 			return
 		}
-		payload := make([]byte, f.length)
-		if _, err := io.ReadFull(s.clientR, payload); err != nil {
-			return
-		}
-		for i := range payload {
-			payload[i] ^= f.mask[i%4]
-		}
+
 		if ctl {
+			var ctlBuf [125]byte
+			payload := ctlBuf[:f.length]
+			if f.length > 0 {
+				if dl := clampDeadline(time.Now(), time.Now().Add(msgTimeout)); !dl.IsZero() {
+					_ = s.client.SetReadDeadline(dl)
+				}
+				if _, err := io.ReadFull(s.clientR, payload); err != nil {
+					if isTimeoutErr(err) {
+						s.failClient(closePolicyViolation, "message read timeout")
+					}
+					return
+				}
+				for i := range payload {
+					payload[i] ^= f.mask[i%4]
+				}
+			}
 			if f.opcode != opClose && s.appIdleExpired() {
 				s.failClient(closePolicyViolation, "idle timeout")
 				return
@@ -1724,18 +1778,62 @@ func (s *wsSession) clientToNode() {
 			}
 			continue
 		}
-		s.refreshAppActivity()
-		if f.opcode != opContinue {
-			msgOp, msg, inMsg = f.opcode, payload, true
-		} else {
-			msg = append(msg, payload...)
+
+		if !inMsg {
+			msgOp = f.opcode
+			inMsg = true
+			msgDeadline = time.Now().Add(msgTimeout)
 		}
+
+		limit := s.g.config().maxInflightBodyBytes
+		if limit <= 0 {
+			limit = defaultMaxInflightBodyBytes
+		}
+		ipLimit := perIPBodyLimit(limit)
+
+		if f.length > 0 {
+			if dl := clampDeadline(time.Now(), msgDeadline); !dl.IsZero() {
+				_ = s.client.SetReadDeadline(dl)
+			}
+			rem := f.length
+			maskOff := 0
+			for rem > 0 {
+				want := rem
+				if want > uint64(len(chunk)) {
+					want = uint64(len(chunk))
+				}
+				n, err := s.clientR.Read(chunk[:want])
+				if n > 0 {
+					if !s.g.bodyBudget.tryAcquire(s.clientIP, int64(n), limit, ipLimit) {
+						releaseMsg()
+						s.failClient(closeTryAgainLater, "request body memory budget exhausted")
+						return
+					}
+					heldBody += int64(n)
+					for i := 0; i < n; i++ {
+						chunk[i] ^= f.mask[(maskOff+i)&3]
+					}
+					msg = append(msg, chunk[:n]...)
+					maskOff += n
+					rem -= uint64(n)
+				}
+				if err != nil {
+					if isTimeoutErr(err) {
+						s.failClient(closePolicyViolation, "message read timeout")
+					}
+					return
+				}
+			}
+		}
+
+		s.refreshAppActivity()
 		if !f.fin {
 			continue
 		}
 		inMsg = false
+		msgDeadline = time.Time{}
 		if closed {
-			msg = nil
+			releaseMsg()
 			continue
 		}
 		v := CheckJSONRPC(msg)
@@ -1745,7 +1843,7 @@ func (s *wsSession) clientToNode() {
 		if v.Reason == allow && hasReservedWSNonceID(v.IDs) {
 			v.Reason = reasonParse
 		}
-		if v.Reason == allow && (v.HasABCIQuery || v.HasSearch) && (v.Batch || v.TotalReqs != 1 || v.HasSubOp) {
+		if v.Reason == allow && (v.HasABCIQuery || v.HasSearch || v.HasHeavyRPC) && (v.Batch || v.TotalReqs != 1 || v.HasSubOp) {
 			v.Reason = reasonParse
 		}
 		if v.Reason == allow && v.HasSubOp && (v.Batch || v.TotalReqs != 1) {
@@ -1761,48 +1859,48 @@ func (s *wsSession) clientToNode() {
 			}
 		}
 		if v.Reason != allow {
+			releaseMsg()
 			s.g.wsBlocked.Add(1)
 			s.g.countBlock(v.Reason, "websocket")
 			if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
 				return
 			}
-			msg = nil
 			continue
 		}
 		var pending *wsPendingABCI
 		forwardMsg := msg
-		if (v.HasABCIQuery || v.HasSearch) && s.ps != nil && s.backendKey != "" {
+		if (v.HasABCIQuery || v.HasSearch || v.HasHeavyRPC) && s.ps != nil && s.backendKey != "" {
 			if v.Batch || len(v.IDs) != 1 {
+				releaseMsg()
 				v.Reason = reasonParse
 				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
 					return
 				}
-				msg = nil
 				continue
 			}
 			origID, jsonrpcVer, rpcMethod, params, ok := parseCanonicalWSGatedRPC(msg)
 			if !ok {
+				releaseMsg()
 				v.Reason = reasonParse
 				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
 					return
 				}
-				msg = nil
 				continue
 			}
 			if s.hasPendingABCI() {
+				releaseMsg()
 				if err := s.writeClient(encodeFrame(opText, jsonRPCBusyError(&v, "abci_query already in flight, retry"), false)); err != nil {
 					return
 				}
-				msg = nil
 				continue
 			}
 			nonce, err := newWSNonce()
 			if err != nil {
+				releaseMsg()
 				v.Reason = reasonParse
 				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
 					return
 				}
-				msg = nil
 				continue
 			}
 			rewritten, err := json.Marshal(wsABCIWireReq{
@@ -1812,11 +1910,11 @@ func (s *wsSession) clientToNode() {
 				Params:  params,
 			})
 			if err != nil {
+				releaseMsg()
 				v.Reason = reasonParse
 				if err := s.writeClient(encodeFrame(opText, JSONRPCError(v), false)); err != nil {
 					return
 				}
-				msg = nil
 				continue
 			}
 			var contractRel func()
@@ -1824,13 +1922,17 @@ func (s *wsSession) clientToNode() {
 			isCompute := v.HasComputeABCI
 			if isCompute {
 				pc := s.ps.computeGate.getConfig()
-				if len(v.ComputeContracts) > 0 && (pc.perContractMax > 0 || pc.perContractRPS > 0) {
-					rel, ok := s.ps.computeGate.contracts.acquireMany(v.ComputeContracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
+				if pc.perContractMax > 0 || pc.perContractRPS > 0 {
+					contracts := v.ComputeContracts
+					if len(contracts) == 0 {
+						contracts = []string{syntheticUnknownContractBucket}
+					}
+					rel, ok := s.ps.computeGate.contracts.acquireMany(contracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
 					if !ok {
+						releaseMsg()
 						if err := s.writeClient(encodeFrame(opText, jsonRPCBusyError(&v, "per-contract compute limit exceeded, retry"), false)); err != nil {
 							return
 						}
-						msg = nil
 						continue
 					}
 					contractRel = rel
@@ -1849,13 +1951,14 @@ func (s *wsSession) clientToNode() {
 			var b *gatedBackend
 			var status int
 			if isCompute {
-				b, status = s.ps.abciGate.acquireForBackendCompute(acqCtx, s.backendKey, computeCap)
+				b, status = s.ps.abciGate.acquireForBackendCompute(acqCtx, s.clientIP, s.backendKey, computeCap)
 			} else {
-				b, status = s.ps.abciGate.acquireForBackend(acqCtx, s.backendKey, 0)
+				b, status = s.ps.abciGate.acquireForBackend(acqCtx, s.clientIP, s.backendKey, 0)
 			}
 			close(stopWatcher)
 			acqCancel()
 			if status != 0 {
+				releaseMsg()
 				if contractRel != nil {
 					contractRel()
 				}
@@ -1869,7 +1972,6 @@ func (s *wsSession) clientToNode() {
 				if err := s.writeClient(encodeFrame(opText, jsonRPCBusyError(&v, errMsg), false)); err != nil {
 					return
 				}
-				msg = nil
 				continue
 			}
 			quotedNonce := []byte(strconv.Quote(nonce))
@@ -1883,7 +1985,7 @@ func (s *wsSession) clientToNode() {
 				origID:      origID,
 				release: func() {
 					relOnce.Do(func() {
-						s.ps.abciGate.releaseCompute(b, isCompute)
+						s.ps.abciGate.releaseCompute(b, isCompute, s.clientIP)
 						if contractRel != nil {
 							contractRel()
 						}
@@ -1902,12 +2004,13 @@ func (s *wsSession) clientToNode() {
 			s.abciActive = pending
 			s.abciMu.Unlock()
 		}
-		if err := s.writeNode(encodeFrame(msgOp, forwardMsg, true)); err != nil {
+		err = s.writeNode(encodeFrame(msgOp, forwardMsg, true))
+		releaseMsg()
+		if err != nil {
 			if pending != nil {
 				s.releasePendingABCI(pending)
 			}
 			return
 		}
-		msg = nil
 	}
 }

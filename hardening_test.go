@@ -188,7 +188,7 @@ func TestUnifiedPhysicalNodeComputeGateLCDAndRPC(t *testing.T) {
 	}
 	g, rpcProxyAddr, lcdProxyAddr := startGuardWithDial(t, cfg, dialFn)
 
-	contract := "secret1examplecontractnode0000000000000000001"
+	contract := testBech32Addr("secret", 50)
 	hexData := hex.EncodeToString(pbString(1, contract))
 
 	var wg sync.WaitGroup
@@ -199,8 +199,9 @@ func TestUnifiedPhysicalNodeComputeGateLCDAndRPC(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			ip := fmt.Sprintf("198.51.100.%d", i+1)
 			for r := 0; r < 2; r++ {
-				code, _, _ := httpGet(t, fmt.Sprintf("http://%s/compute/v1beta1/query/%s/abcd?i=%d", lcdProxyAddr, contract, i))
+				code, _, _ := httpGetIP(t, fmt.Sprintf("http://%s/compute/v1beta1/query/%s/abcd?i=%d", lcdProxyAddr, contract, i), ip)
 				if code != http.StatusOK {
 					failed.Add(1)
 				}
@@ -213,9 +214,10 @@ func TestUnifiedPhysicalNodeComputeGateLCDAndRPC(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			ip := fmt.Sprintf("198.51.100.%d", i+31)
 			for r := 0; r < 2; r++ {
 				uri := fmt.Sprintf("http://%s/abci_query?path=%%22/secret.compute.v1beta1.Query/QuerySecretContract%%22&data=0x%s", rpcProxyAddr, hexData)
-				code, _, _ := httpGet(t, uri)
+				code, _, _ := httpGetIP(t, uri, ip)
 				if code != http.StatusOK {
 					failed.Add(1)
 				}
@@ -322,10 +324,10 @@ func TestUnifiedPhysicalNodeComputeGateSaturatedBlocksRPCAndWSAllowsPlainABCI(t 
 	// Fill both SGX compute slots on 192.0.2.20 via LCD compute.
 	lcdDone := make(chan int, 2)
 	for i := 0; i < 2; i++ {
-		go func() {
-			c, _, _ := httpGet(t, "http://"+lcdProxyAddr+"/compute/v1beta1/query/secret1examplecontract00000000000000000001/abcd")
+		go func(idx int) {
+			c, _, _ := httpGetIP(t, "http://"+lcdProxyAddr+"/compute/v1beta1/query/"+testBech32Addr("secret", 51)+"/abcd", fmt.Sprintf("198.51.100.%d", idx+61))
 			lcdDone <- c
-		}()
+		}(i)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && lcd.cur.Load() < 2 {

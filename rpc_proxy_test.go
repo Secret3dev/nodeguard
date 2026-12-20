@@ -282,6 +282,65 @@ func httpGet(t *testing.T, url string) (int, http.Header, string) {
 	return resp.StatusCode, resp.Header, string(b)
 }
 
+func httpGetIP(t *testing.T, rawURL, ip string) (int, http.Header, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip != "" {
+		req.Header.Set("X-Forwarded-For", ip)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, string(b)
+}
+
+func httpPostIP(t *testing.T, rawURL, contentType, ip string, body []byte) (int, http.Header, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, rawURL, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if ip != "" {
+		req.Header.Set("X-Forwarded-For", ip)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header, string(b)
+}
+
+func testBech32Addr(hrp string, seed uint64) string {
+	var data5 [32]byte
+	for i := 0; i < 12; i++ {
+		data5[31-i] = byte((seed >> uint(i*5)) & 31)
+	}
+	vals := append(bech32HRPExpand(hrp), data5[:]...)
+	vals = append(vals, 0, 0, 0, 0, 0, 0)
+	mod := bech32Polymod(vals) ^ 1
+	var sb strings.Builder
+	sb.WriteString(hrp)
+	sb.WriteByte('1')
+	for _, b := range data5 {
+		sb.WriteByte(bech32Charset[b])
+	}
+	for i := 0; i < 6; i++ {
+		sb.WriteByte(bech32Charset[(mod>>uint(5*(5-i)))&31])
+	}
+	return sb.String()
+}
+
 func dialGuard(t *testing.T, addr, host, ip string) (*wsClient, *http.Response) {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
@@ -453,8 +512,9 @@ func TestComputePerNodeCap(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			ip := fmt.Sprintf("203.0.113.%d", (i%200)+1)
 			for r := 0; r < rounds; r++ {
-				code, _, _ := httpGet(t, fmt.Sprintf("http://"+lcdAddr+"/compute/v1beta1/query/x?i=%d", i))
+				code, _, _ := httpGetIP(t, fmt.Sprintf("http://"+lcdAddr+"/compute/v1beta1/query/x?i=%d", i), ip)
 				if code != http.StatusOK {
 					bad.Add(1)
 				}
@@ -489,7 +549,10 @@ func TestComputeQueueOverflow429(t *testing.T) {
 	_, _, lcdAddr := startGuard(t, cfg)
 	codes := make(chan int, 3)
 	for i := 0; i < 3; i++ {
-		go func() { c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/q"); codes <- c }()
+		go func(idx int) {
+			c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/q", fmt.Sprintf("198.51.100.%d", idx+1))
+			codes <- c
+		}(i)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -499,7 +562,7 @@ func TestComputeQueueOverflow429(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(50 * time.Millisecond)
-	code, hdr, _ := httpGet(t, "http://"+lcdAddr+"/compute/q")
+	code, hdr, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/q", "198.51.100.99")
 	if code != http.StatusTooManyRequests || hdr.Get("Retry-After") != "1" {
 		t.Fatalf("overflow: %d Retry-After=%q", code, hdr.Get("Retry-After"))
 	}
@@ -525,11 +588,10 @@ func TestComputePathEscapeDoesNotUseGate(t *testing.T) {
 	cfg := testConfigCompute(t, []string{lcd.srv.URL}, 5, 64, 10000)
 	_, _, lcdAddr := startGuard(t, cfg)
 
-	// A path-traversal request's .. gets cleaned by Go's HTTP server
-	// before it reaches the handler, so it becomes a normal LCD path.
-	code, _, body := httpGet(t, "http://"+lcdAddr+"/compute/../cosmos/bank/v1beta1/balances/x")
-	if code != 200 || !strings.Contains(body, `"a"`) {
-		t.Fatalf("path-traversal: %d %s", code, body)
+	// Paths containing dot segments are rejected before reaching backends.
+	code, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/../cosmos/bank/v1beta1/balances/x")
+	if code != http.StatusBadRequest {
+		t.Fatalf("dot-segment path: got %d, want 400", code)
 	}
 }
 

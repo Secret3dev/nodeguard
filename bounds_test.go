@@ -274,7 +274,7 @@ func TestComputeListingSyntheticBuckets(t *testing.T) {
 
 	done := make(chan int, 2)
 	go func() {
-		c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/contracts/1")
+		c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/contracts/1", "198.51.100.31")
 		done <- c
 	}()
 	deadline := time.Now().Add(2 * time.Second)
@@ -283,20 +283,20 @@ func TestComputeListingSyntheticBuckets(t *testing.T) {
 	}
 
 	// Different code_id shares the same synthetic bucket and gets 429.
-	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/contracts/2"); c != http.StatusTooManyRequests {
+	if c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/contracts/2", "198.51.100.32"); c != http.StatusTooManyRequests {
 		t.Fatalf("2nd contracts/{code_id} across different code_id: got %d, want 429", c)
 	}
 
 	// /compute/v1beta1/codes uses its own synthetic bucket: 1st succeeds (held), 2nd gets 429.
 	go func() {
-		c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/codes")
+		c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/codes", "198.51.100.33")
 		done <- c
 	}()
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && lcd.cur.Load() < 2 {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/codes"); c != http.StatusTooManyRequests {
+	if c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/codes", "198.51.100.34"); c != http.StatusTooManyRequests {
 		t.Fatalf("2nd concurrent /compute/v1beta1/codes: got %d, want 429", c)
 	}
 
@@ -321,7 +321,7 @@ func TestComputeListingSyntheticBuckets(t *testing.T) {
 		return true
 	}
 
-	realContract := "secret1examplecontractreal000000000000000001"
+	realContract := testBech32Addr("secret", 30)
 	pbData := pbString(1, realContract)
 	hexData := hex.EncodeToString(pbData)
 	b64Data := base64.StdEncoding.EncodeToString(pbData)
