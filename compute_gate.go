@@ -837,7 +837,7 @@ func (cg *ComputeGate) getConfig() parsedCompute {
 	return pc
 }
 
-func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Request, body []byte, b *gatedBackend, clientIP string, timeout time.Duration, canRetry bool, releaseContract, releaseBody func()) (served, retryable bool) {
+func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, b *gatedBackend, clientIP string, timeout time.Duration, canRetry bool, releaseContract func()) (served, retryable bool) {
 	slotReleased := false
 	releaseSlot := func() {
 		if !slotReleased {
@@ -852,9 +852,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		if releaseContract != nil {
 			releaseContract()
 		}
-		if releaseBody != nil {
-			releaseBody()
-		}
+		reqBody.releaseAll()
 		cg.guard.setErrorWriteDeadline(w)
 		writeLCDError(w, http.StatusBadRequest, string(reasonParse))
 		flushResponse(w)
@@ -883,16 +881,16 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		target.RawQuery = r.URL.RawQuery
 	}
 
-	outReq, err := http.NewRequestWithContext(bgCtx, r.Method, target.String(), bytes.NewReader(body))
+	bodyBytes := reqBody.bytes()
+	outReq, err := http.NewRequestWithContext(bgCtx, r.Method, target.String(), bytes.NewReader(bodyBytes))
 	if err != nil {
+		bodyBytes = nil
 		cancel()
 		releaseSlot()
 		if releaseContract != nil {
 			releaseContract()
 		}
-		if releaseBody != nil {
-			releaseBody()
-		}
+		reqBody.releaseAll()
 		b.errors.Add(1)
 		cg.guard.setErrorWriteDeadline(w)
 		http.Error(w, "compute backend error", http.StatusBadGateway)
@@ -907,9 +905,12 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	}
 	stripHopByHop(outReq.Header)
 	outReq.Host = r.Host
-	outReq.ContentLength = int64(len(body))
+	outReq.ContentLength = int64(len(bodyBytes))
+	bodyBytes = nil
 
 	resp, err := cg.client.Do(outReq)
+	outReq.Body = nil
+	outReq.GetBody = nil
 	outReq = nil
 	if err != nil {
 		cancel()
@@ -921,9 +922,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		if releaseContract != nil {
 			releaseContract()
 		}
-		if releaseBody != nil {
-			releaseBody()
-		}
+		reqBody.releaseAll()
 		if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 			b.canceled.Add(1)
 			w.WriteHeader(499)
@@ -952,9 +951,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		if releaseContract != nil {
 			releaseContract()
 		}
-		if releaseBody != nil {
-			releaseBody()
-		}
+		reqBody.releaseAll()
 		b.canceled.Add(1)
 		w.WriteHeader(499)
 		return false, false
@@ -1005,9 +1002,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		if releaseContract != nil {
 			releaseContract()
 		}
-		if releaseBody != nil {
-			releaseBody()
-		}
+		reqBody.releaseAll()
 		releaseReply()
 		cg.guard.setErrorWriteDeadline(w)
 		writeReplyBudget503(w)
@@ -1022,9 +1017,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		if releaseContract != nil {
 			releaseContract()
 		}
-		if releaseBody != nil {
-			releaseBody()
-		}
+		reqBody.releaseAll()
 		releaseReply()
 		if r.Context().Err() != nil && !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 			b.canceled.Add(1)
@@ -1051,9 +1044,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		if releaseContract != nil {
 			releaseContract()
 		}
-		if releaseBody != nil {
-			releaseBody()
-		}
+		reqBody.releaseAll()
 		buf = nil
 		releaseReply()
 		b.errors.Add(1)
@@ -1069,10 +1060,7 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	if releaseContract != nil {
 		releaseContract()
 	}
-	body = nil
-	if releaseBody != nil {
-		releaseBody()
-	}
+	reqBody.releaseAll()
 
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetWriteDeadline(time.Now().Add(timeout))
@@ -1097,23 +1085,23 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 // before acquiring a per-node backend slot, with dial-error failover across
 // healthy peers.
 func (cg *ComputeGate) ServeCompute(w http.ResponseWriter, r *http.Request, body []byte, contract string) {
-	cg.ServeComputeWithRelease(w, r, body, contract, nil)
+	cg.ServeComputeWithRelease(w, r, &boundedBody{data: body}, contract)
 }
 
-func (cg *ComputeGate) ServeComputeWithRelease(w http.ResponseWriter, r *http.Request, body []byte, contract string, releaseBody func()) {
+func (cg *ComputeGate) ServeComputeWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, contract string) {
 	if contract == "" {
-		cg.ServeComputeManyWithRelease(w, r, body, nil, releaseBody)
+		cg.ServeComputeManyWithRelease(w, r, reqBody, nil)
 		return
 	}
-	cg.ServeComputeManyWithRelease(w, r, body, []string{contract}, releaseBody)
+	cg.ServeComputeManyWithRelease(w, r, reqBody, []string{contract})
 }
 
 // ServeComputeMany handles a compute query with one or more contract/bucket keys.
 func (cg *ComputeGate) ServeComputeMany(w http.ResponseWriter, r *http.Request, body []byte, contracts []string) {
-	cg.ServeComputeManyWithRelease(w, r, body, contracts, nil)
+	cg.ServeComputeManyWithRelease(w, r, &boundedBody{data: body}, contracts)
 }
 
-func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *http.Request, body []byte, contracts []string, releaseBody func()) {
+func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *http.Request, reqBody *boundedBody, contracts []string) {
 	pc := cg.getConfig()
 	clientIP := ""
 	if cg.guard != nil {
@@ -1124,9 +1112,7 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 		}
 		replyIPLimit := perIPReplyLimit(replyLimit)
 		if cg.guard.replyBudget.exhausted(clientIP, replyLimit, replyIPLimit) {
-			if releaseBody != nil {
-				releaseBody()
-			}
+			reqBody.releaseAll()
 			cg.guard.setErrorWriteDeadline(w)
 			writeReplyBudget503(w)
 			flushResponse(w)
@@ -1141,9 +1127,7 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 		}
 		rel, ok := cg.contracts.acquireMany(contracts, pc.perContractMax, pc.perContractRPS, pc.perContractBurst)
 		if !ok {
-			if releaseBody != nil {
-				releaseBody()
-			}
+			reqBody.releaseAll()
 			cg.guard.setErrorWriteDeadline(w)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "per-contract compute limit exceeded, retry", http.StatusTooManyRequests)
@@ -1166,9 +1150,7 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 			if releaseContract != nil {
 				releaseContract()
 			}
-			if releaseBody != nil {
-				releaseBody()
-			}
+			reqBody.releaseAll()
 			cg.guard.setErrorWriteDeadline(w)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "compute queue full, retry", http.StatusTooManyRequests)
@@ -1178,9 +1160,7 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 			if releaseContract != nil {
 				releaseContract()
 			}
-			if releaseBody != nil {
-				releaseBody()
-			}
+			reqBody.releaseAll()
 			cg.guard.setErrorWriteDeadline(w)
 			if hadDialFail {
 				http.Error(w, "compute backend error", http.StatusBadGateway)
@@ -1195,7 +1175,7 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 			return
 		}
 
-		served, retryable := cg.serveComputeAttempt(w, r, body, b, clientIP, pc.backendTimeout, attempt < maxDialFailoverTries-1, releaseContract, releaseBody)
+		served, retryable := cg.serveComputeAttempt(w, r, reqBody, b, clientIP, pc.backendTimeout, attempt < maxDialFailoverTries-1, releaseContract)
 		if retryable {
 			hadDialFail = true
 			cg.guard.markLCDDialFailed(b.key)

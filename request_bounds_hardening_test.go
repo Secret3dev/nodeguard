@@ -1251,3 +1251,209 @@ func TestRepeatedV1PrefixAndUnaddressedComputeBucketIsolation(t *testing.T) {
 		}
 	}
 }
+
+type blockingResponseWriter struct {
+	hdr     http.Header
+	code    int
+	entered chan struct{}
+	unblock <-chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingResponseWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = make(http.Header)
+	}
+	return w.hdr
+}
+
+func (w *blockingResponseWriter) WriteHeader(statusCode int) {
+	if w.code == 0 {
+		w.code = statusCode
+	}
+}
+
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	w.once.Do(func() {
+		close(w.entered)
+	})
+	<-w.unblock
+	return len(p), nil
+}
+
+func (w *blockingResponseWriter) Flush() {}
+
+func TestComputeSlowClientReleasesRequestBodyHeapBeforeReplyDrain(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer up.Close()
+
+	raw, err := json.Marshal(Config{
+		LCDBackends: []BackendEntry{{Name: "lcd0", URL: up.URL, HealthURL: up.URL + "/health"}},
+		Compute: ComputeConfig{
+			PerNodeMax:     6,
+			QueueMax:       intPtr(64),
+			QueueTimeoutMS: 10000,
+		},
+		MaxInflightBodyBytes: 256 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := NewGuard(cfg, func(string, ...any) {})
+	g.ProbeAll(t.Context())
+	lcdHandler := &LCDHandler{guard: g}
+
+	const (
+		numClients = 24
+		bodySize   = 3 << 20 // 3 MiB per request -> 72 MiB total request bodies
+	)
+
+	// Measure baseline live heap before launching slow-draining clients.
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	unblock := make(chan struct{})
+	var wg sync.WaitGroup
+	enteredChans := make([]chan struct{}, numClients)
+	writers := make([]*blockingResponseWriter, numClients)
+
+	// Shared 32 KiB filler chunk so the test harness itself never holds 72 MiB.
+	filler := bytes.Repeat([]byte("A"), 32<<10)
+
+	for i := 0; i < numClients; i++ {
+		entered := make(chan struct{})
+		enteredChans[i] = entered
+		bw := &blockingResponseWriter{entered: entered, unblock: unblock}
+		writers[i] = bw
+
+		pr, pw := io.Pipe()
+		var req *http.Request
+		contract := testBech32Addr("secret", uint64(300+i))
+		if i%2 == 0 {
+			// LCD compute GET-with-body (3 MiB).
+			req, err = http.NewRequest(http.MethodGet, "http://lcd.example.com/compute/v1beta1/query/"+contract+"/abcd", pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func(w *io.PipeWriter) {
+				defer w.Close()
+				for rem := bodySize; rem > 0; {
+					n := len(filler)
+					if n > rem {
+						n = rem
+					}
+					if _, werr := w.Write(filler[:n]); werr != nil {
+						return
+					}
+					rem -= n
+				}
+			}(pw)
+		} else {
+			// LCD gRPC-Web QuerySecretContract (3 MiB framed protobuf payload).
+			req, err = http.NewRequest(http.MethodPost, "http://lcd.example.com/secret.compute.v1beta1.Query/QuerySecretContract", pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/grpc-web+proto")
+			addrField := pbString(1, contract)
+			padLen := bodySize - 5 - len(addrField) - 4 // 5-byte frame hdr + field1 + field2 tag/varint
+			field2Hdr := binary.AppendUvarint([]byte{byte(2<<3 | 2)}, uint64(padLen))
+			msgLen := len(addrField) + len(field2Hdr) + padLen
+			var frameHdr [5]byte
+			binary.BigEndian.PutUint32(frameHdr[1:], uint32(msgLen))
+			go func(w *io.PipeWriter, fh [5]byte, af, f2h []byte, plen int) {
+				defer w.Close()
+				if _, werr := w.Write(fh[:]); werr != nil {
+					return
+				}
+				if _, werr := w.Write(af); werr != nil {
+					return
+				}
+				if _, werr := w.Write(f2h); werr != nil {
+					return
+				}
+				for rem := plen; rem > 0; {
+					n := len(filler)
+					if n > rem {
+						n = rem
+					}
+					if _, werr := w.Write(filler[:n]); werr != nil {
+						return
+					}
+					rem -= n
+				}
+			}(pw, frameHdr, addrField, field2Hdr, padLen)
+		}
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
+
+		wg.Add(1)
+		go func(w *blockingResponseWriter, r *http.Request) {
+			defer wg.Done()
+			lcdHandler.ServeHTTP(w, r)
+		}(bw, req)
+	}
+
+	// Wait for all 24 requests to finish upstream execution, release compute/body
+	// budgets, and park inside blockingResponseWriter.Write (simulating slow drain).
+	for i, ch := range enteredChans {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			close(unblock)
+			t.Fatalf("client %d did not reach reply write phase in time", i)
+		}
+	}
+
+	// Confirm bodyBudget and compute slots are 0 while all 24 handlers are paused mid-write.
+	if used, _ := g.bodyBudget.stats(); used != 0 {
+		close(unblock)
+		t.Fatalf("bodyBudget still charged %d bytes during slow reply drain", used)
+	}
+	if inFlight := g.gate.snapshot().Backends[0].InFlight; inFlight != 0 {
+		close(unblock)
+		t.Fatalf("compute slot still held (%d) during slow reply drain", inFlight)
+	}
+
+	// Run GC twice and confirm live heap does NOT retain the 72 MiB of request bodies.
+	runtime.GC()
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	var retained int64
+	if after.HeapAlloc > before.HeapAlloc {
+		retained = int64(after.HeapAlloc - before.HeapAlloc)
+	}
+	const maxAllowedRetained = (numClients * bodySize) / 3 // < 24 MiB vs 72 MiB sent
+	if retained >= maxAllowedRetained {
+		close(unblock)
+		t.Fatalf("retained HeapAlloc during slow reply drain = %d MiB (before=%d MiB after=%d MiB), want < %d MiB (sent %d MiB of request bodies)",
+			retained>>20, before.HeapAlloc>>20, after.HeapAlloc>>20, maxAllowedRetained>>20, (numClients*bodySize)>>20)
+	}
+
+	close(unblock)
+	wg.Wait()
+	for i, bw := range writers {
+		if bw.code != http.StatusOK {
+			t.Fatalf("client %d status = %d, want 200", i, bw.code)
+		}
+	}
+}
