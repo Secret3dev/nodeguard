@@ -697,9 +697,9 @@ func (cl *contractLimiter) acquireMany(addrs []string, maxConc int, rps float64,
 	}, true
 }
 
-func (cl *contractLimiter) stats() (tracked int, rejected429 uint64) {
+func (cl *contractLimiter) stats() (tracked int, rejected429 uint64, evictions uint64) {
 	cl.mu.Lock()
 	tracked = len(cl.entries)
 	cl.mu.Unlock()
-	return tracked, cl.rejected429.Load()
+	return tracked, cl.rejected429.Load(), cl.evictions.Load()
 }

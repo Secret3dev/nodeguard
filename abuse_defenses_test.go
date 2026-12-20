@@ -289,12 +289,12 @@ func TestContractLimiterBoundedMemoryUnderSpray(t *testing.T) {
 	}
 	wg.Wait()
 
-	tracked, _ := cl.stats()
+	tracked, _, evictions := cl.stats()
 	if tracked > maxEntries {
 		t.Fatalf("tracked contracts=%d exceeds maxEntries=%d", tracked, maxEntries)
 	}
-	if cl.evictions.Load() == 0 {
-		t.Fatal("expected LRU evictions under spray, got 0")
+	if evictions == 0 || evictions != cl.evictions.Load() {
+		t.Fatalf("expected LRU evictions under spray, stats=%d atomic=%d", evictions, cl.evictions.Load())
 	}
 
 	// Active entries must still be present with inFlight=1.
@@ -318,7 +318,7 @@ func TestContractLimiterBoundedMemoryUnderSpray(t *testing.T) {
 	if _, okC := tiny.acquire("secret1tinycontract00000000000000000000000c", 1, 0, 0); okC {
 		t.Fatal("expected fail-closed when all tracked slots are active")
 	}
-	if tracked, _ := tiny.stats(); tracked != 2 {
+	if tracked, _, _ := tiny.stats(); tracked != 2 {
 		t.Fatalf("tiny tracked=%d, want 2", tracked)
 	}
 }

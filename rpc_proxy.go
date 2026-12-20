@@ -226,6 +226,7 @@ type Guard struct {
 	computeHosts *computeHostPool
 	gate         *ComputeGate // default pool compute gate
 	abciGate     *ABCIGate    // default pool RPC ABCI gate
+	lcdABCIGate  *ABCIGate    // default pool LCD ABCI gate
 
 	ua          *uaLimiter
 	ws          wsSlots
@@ -317,6 +318,7 @@ func NewGuard(cfg *settings, logf func(string, ...any)) *Guard {
 	g.pools[""] = defState
 	g.gate = defState.computeGate
 	g.abciGate = defState.abciGate
+	g.lcdABCIGate = defState.lcdABCIGate
 
 	g.applyPools(cfg, nil, nil)
 	return g
@@ -501,6 +503,16 @@ func (g *Guard) countBlock(why Reason, where string) {
 	if now-last >= int64(time.Second) && g.lastLog.CompareAndSwap(last, now) {
 		g.logf("blocked %s: %s", where, why)
 	}
+}
+
+func (g *Guard) snapshotReasons() map[string]uint64 {
+	g.reasonMu.Lock()
+	out := make(map[string]uint64, len(g.reasons))
+	for r, n := range g.reasons {
+		out[string(r)] = n
+	}
+	g.reasonMu.Unlock()
+	return out
 }
 
 func (g *Guard) checkUARateLimit(w http.ResponseWriter, r *http.Request) bool {
@@ -1812,6 +1824,7 @@ type PoolHealth struct {
 	WSMax       int             `json:"ws_max,omitempty"`
 	Compute     ComputeSnapshot `json:"compute"`
 	ABCI        GateSnapshot    `json:"abci"`
+	LCDABCI     GateSnapshot    `json:"lcd_abci_gate"`
 }
 
 type BodyBudgetHealth struct {
@@ -1827,10 +1840,12 @@ type HealthStatus struct {
 	LCD                 LCDHealth             `json:"lcd"`
 	Compute             ComputeSnapshot       `json:"compute"`
 	ABCI                GateSnapshot          `json:"abci"`
+	LCDABCI             GateSnapshot          `json:"lcd_abci_gate"`
 	WS                  WSHealth              `json:"ws"`
 	BodyBudget          BodyBudgetHealth      `json:"body_budget"`
 	ReplyBudget         BodyBudgetHealth      `json:"reply_budget"`
 	UARateLimits        UARateLimitSnapshot   `json:"ua_rate_limits"`
+	Reasons             map[string]uint64     `json:"reasons"`
 	Pools               map[string]PoolHealth `json:"pools,omitempty"`
 }
 
@@ -1928,6 +1943,7 @@ func (g *Guard) Snapshot() HealthStatus {
 			if ps != nil {
 				ph.Compute = ps.computeGate.snapshot()
 				ph.ABCI = ps.abciGate.snapshot()
+				ph.LCDABCI = ps.lcdABCIGate.snapshot()
 			}
 			poolsHealth[name] = ph
 		}
@@ -1959,6 +1975,7 @@ func (g *Guard) Snapshot() HealthStatus {
 		},
 		Compute: g.gate.snapshot(),
 		ABCI:    g.abciGate.snapshot(),
+		LCDABCI: g.lcdABCIGate.snapshot(),
 		WS: WSHealth{
 			Open:    wsOpen,
 			Clients: wsClients,
@@ -1979,6 +1996,7 @@ func (g *Guard) Snapshot() HealthStatus {
 			Rejected503:   replyRej,
 		},
 		UARateLimits: g.ua.snapshot(),
+		Reasons:      g.snapshotReasons(),
 		Pools:        poolsHealth,
 	}
 }
