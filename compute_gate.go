@@ -31,6 +31,12 @@ const (
 	computePrefix          = "/compute/"
 	secretComputePrefix    = "/secret/compute/"
 	secretComputeDotPrefix = "/secret.compute."
+	cosmwasmWasmPrefix     = "/cosmwasm/wasm/"
+	cosmwasmWasmDotPrefix  = "/cosmwasm.wasm."
+	lcdTxSimulatePath      = "/cosmos/tx/v1beta1/simulate"
+	grpcWebTxSimulatePath  = "/cosmos.tx.v1beta1.service/simulate"
+	abciSimulatePath       = "/app/simulate"
+	abciSimulatePrefix     = "/app/simulate/"
 	maxDialFailoverTries   = 3
 )
 
@@ -924,9 +930,9 @@ func (cg *ComputeGate) ServeComputeMany(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
-// isComputePath returns true for paths that resolve under /compute/,
-// /secret/compute/, or /secret.compute. (gRPC-Web) once percent-encoding and
-// dot segments are decoded and cleaned.
+// isComputePath returns true for paths that resolve under compute, CosmWasm,
+// or transaction simulation endpoints once percent-encoding and dot segments
+// are decoded and cleaned.
 func isComputePath(p string) bool {
 	return isComputeClean(decodePathLenient(p))
 }
@@ -935,7 +941,10 @@ func isComputeClean(p string) bool {
 	clean := strings.ToLower(path.Clean("/" + p))
 	return clean == "/compute" || strings.HasPrefix(clean, computePrefix) ||
 		clean == "/secret/compute" || strings.HasPrefix(clean, secretComputePrefix) ||
-		strings.HasPrefix(clean, secretComputeDotPrefix)
+		strings.HasPrefix(clean, secretComputeDotPrefix) ||
+		clean == "/cosmwasm/wasm" || strings.HasPrefix(clean, cosmwasmWasmPrefix) ||
+		strings.HasPrefix(clean, cosmwasmWasmDotPrefix) ||
+		clean == lcdTxSimulatePath || clean == grpcWebTxSimulatePath
 }
 
 // ComputeSnapshot is the status of the compute gate on /_health.

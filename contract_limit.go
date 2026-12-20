@@ -22,6 +22,7 @@ const (
 	defaultContractIdleTTL                = 5 * time.Minute
 	syntheticComputeCodesBucket           = "__compute_codes__"
 	syntheticComputeContractsByCodeBucket = "__compute_contracts_by_code__"
+	syntheticTxSimulateBucket             = "__tx_simulate__"
 )
 
 // decodePathLenient undoes up to 3 layers of percent-encoding, falling back to
@@ -80,14 +81,36 @@ func isContractAddr(s string) bool {
 	return true
 }
 
-// isABCIComputePath reports whether an abci_query path targets a compute
-// query handler (e.g. /secret.compute.*, /compute.*, /compute/*, /secret/compute/*).
+// isRawABCISimulatePath matches Cosmos SDK SplitABCIQueryPath semantics, which
+// splits on '/' without path cleaning or percent-decoding and dispatches to
+// simulation whenever the first two path segments are "app" and "simulate".
+func isRawABCISimulatePath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	for _, cand := range []string{s, decodePathLenient(s)} {
+		trimmed := strings.TrimPrefix(cand, "/")
+		segs := strings.Split(trimmed, "/")
+		if len(segs) >= 2 && strings.EqualFold(segs[0], "app") && strings.EqualFold(segs[1], "simulate") {
+			return true
+		}
+	}
+	return false
+}
+
+// isABCIComputePath reports whether an abci_query path targets a compute,
+// CosmWasm, or transaction simulation handler.
 func isABCIComputePath(p string) bool {
+	if isRawABCISimulatePath(p) {
+		return true
+	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(p))))
 	return strings.HasPrefix(clean, secretComputeDotPrefix) ||
 		strings.HasPrefix(clean, "/compute.") ||
 		clean == "/compute" || strings.HasPrefix(clean, computePrefix) ||
-		clean == "/secret/compute" || strings.HasPrefix(clean, secretComputePrefix)
+		clean == "/secret/compute" || strings.HasPrefix(clean, secretComputePrefix) ||
+		strings.HasPrefix(clean, cosmwasmWasmDotPrefix) ||
+		clean == "/cosmwasm/wasm" || strings.HasPrefix(clean, cosmwasmWasmPrefix) ||
+		clean == abciSimulatePath || strings.HasPrefix(clean, abciSimulatePrefix) ||
+		clean == grpcWebTxSimulatePath
 }
 
 // extractContractFromProtobuf decodes a protobuf compute query payload and
@@ -158,17 +181,44 @@ func decodeABCIData(raw string, preferHex bool) ([]byte, bool) {
 }
 
 // computeSyntheticBucket returns a fixed-cardinality bucket key for compute
-// listing endpoints that do not address a single contract (codes and contracts
-// by code ID), so they remain bounded under ComputeGate without unbounded LRU
-// key cardinality.
+// listing endpoints and transaction simulation paths that do not address a
+// single contract, so they remain bounded under ComputeGate without unbounded
+// LRU key cardinality.
 func computeSyntheticBucket(rawPath string) string {
+	if isRawABCISimulatePath(rawPath) {
+		return syntheticTxSimulateBucket
+	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(rawPath))))
-	if strings.HasPrefix(clean, secretComputeDotPrefix) || strings.HasPrefix(clean, "/compute.") {
+	if clean == lcdTxSimulatePath || clean == grpcWebTxSimulatePath ||
+		clean == abciSimulatePath || strings.HasPrefix(clean, abciSimulatePrefix) {
+		return syntheticTxSimulateBucket
+	}
+	if strings.HasPrefix(clean, secretComputeDotPrefix) ||
+		strings.HasPrefix(clean, "/compute.") ||
+		strings.HasPrefix(clean, cosmwasmWasmDotPrefix) {
 		if idx := strings.LastIndexByte(clean, '/'); idx >= 0 {
 			switch clean[idx+1:] {
 			case "codes":
 				return syntheticComputeCodesBucket
-			case "contractsbycodeid":
+			case "contractsbycodeid", "contractsbycode":
+				return syntheticComputeContractsByCodeBucket
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(clean, cosmwasmWasmPrefix) {
+		segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+		if len(segs) < 4 || segs[0] != "cosmwasm" || segs[1] != "wasm" || !strings.HasPrefix(segs[2], "v") {
+			return ""
+		}
+		switch segs[3] {
+		case "codes":
+			return syntheticComputeCodesBucket
+		case "code":
+			if len(segs) == 4 {
+				return syntheticComputeCodesBucket
+			}
+			if len(segs) >= 6 && segs[5] == "contracts" {
 				return syntheticComputeContractsByCodeBucket
 			}
 		}
@@ -198,14 +248,15 @@ func computeSyntheticBucket(rawPath string) string {
 }
 
 // extractContractAddress extracts and normalizes (lowercase) a Bech32 contract
-// address from REST compute paths (/compute/..., /secret/compute/...) or
-// gRPC-Web /secret.compute.* requests (protobuf field 1, last-value-wins), or a
-// bounded synthetic bucket key for listing endpoints (/codes, /contracts/{id}).
+// address from REST compute/CosmWasm paths (/compute/..., /secret/compute/...,
+// /cosmwasm/wasm/...) or gRPC-Web /secret.compute.* and /cosmwasm.wasm.*
+// requests (protobuf field 1, last-value-wins), or a bounded synthetic bucket
+// key for listing and transaction simulation endpoints.
 // Returns invalid=true when a gRPC-Web compute request is compressed or has an
 // unparseable frame/protobuf payload (callers must reject with 400).
 func extractContractAddress(rawPath, contentType string, body []byte) (string, bool) {
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
-	if strings.HasPrefix(clean, secretComputeDotPrefix) {
+	if strings.HasPrefix(clean, secretComputeDotPrefix) || strings.HasPrefix(clean, cosmwasmWasmDotPrefix) {
 		bucket := computeSyntheticBucket(clean)
 		if len(body) == 0 && strings.TrimSpace(contentType) == "" {
 			return bucket, false
@@ -232,6 +283,17 @@ func extractContractAddress(rawPath, contentType string, body []byte) (string, b
 
 	if bucket := computeSyntheticBucket(clean); bucket != "" {
 		return bucket, false
+	}
+
+	if strings.HasPrefix(clean, cosmwasmWasmPrefix) {
+		segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+		if len(segs) >= 5 && segs[0] == "cosmwasm" && segs[1] == "wasm" && strings.HasPrefix(segs[2], "v") && segs[3] == "contract" {
+			cand := strings.ToLower(strings.TrimSpace(decodePathLenient(segs[4])))
+			if isContractAddr(cand) {
+				return cand, false
+			}
+		}
+		return "", false
 	}
 
 	if strings.HasPrefix(clean, secretComputePrefix) {

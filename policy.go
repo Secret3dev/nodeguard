@@ -223,6 +223,79 @@ func checkSubscribeQuery(q string) Reason {
 	return allow
 }
 
+// pageExceedsOffset reports whether a 1-indexed page number violates page >= 1
+// or (page - 1) * effectiveLimit > pageOffsetMax without integer overflow.
+func pageExceedsOffset(page, effectiveLimit uint64) bool {
+	if page == 0 {
+		return true
+	}
+	if effectiveLimit == 0 {
+		effectiveLimit = uint64(txsPageLimitMax)
+	}
+	return page-1 > uint64(pageOffsetMax)/effectiveLimit
+}
+
+// parseStrictPositiveUint parses a strict unsigned decimal integer (>= 1).
+func parseStrictPositiveUint(s string) (uint64, bool) {
+	if !isStrictDecimalUint(s) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// unquoteRPCNumeric unwraps optional surrounding JSON double quotes on URI
+// numeric parameters (e.g. page="1" -> "1") without hex-decoding.
+func unquoteRPCNumeric(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		var s string
+		if json.Unmarshal([]byte(trimmed), &s) == nil {
+			return s
+		}
+		return trimmed[1 : len(trimmed)-1]
+	}
+	return trimmed
+}
+
+func hasNonExactKey(v url.Values, exact string) bool {
+	for k := range v {
+		if k != exact && strings.EqualFold(strings.TrimSpace(k), exact) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkSearchPagination enforces 1 <= per_page <= txsPageLimitMax and
+// page >= 1 with (page - 1) * effectivePerPage <= pageOffsetMax.
+func checkSearchPagination(pages, perPages []string, forceDefaultPerPage bool) Reason {
+	var maxPerPage uint64
+	for _, raw := range perPages {
+		n, ok := parseStrictPositiveUint(raw)
+		if !ok || n > uint64(txsPageLimitMax) {
+			return reasonPageLimit
+		}
+		if n > maxPerPage {
+			maxPerPage = n
+		}
+	}
+	effectivePerPage := maxPerPage
+	if effectivePerPage == 0 || forceDefaultPerPage {
+		effectivePerPage = uint64(txsPageLimitMax)
+	}
+	for _, raw := range pages {
+		pg, ok := parseStrictPositiveUint(raw)
+		if !ok || pageExceedsOffset(pg, effectivePerPage) {
+			return reasonPageLimit
+		}
+	}
+	return allow
+}
+
 func checkMethodArgs(method string, args map[string][]string) Reason {
 	switch method {
 	case "abci_query":
@@ -240,6 +313,12 @@ func checkMethodArgs(method string, args map[string][]string) Reason {
 			if isUnboundedSearch(q) {
 				return reasonUnbounded
 			}
+		}
+		if len(args["__bad_page_key__"]) > 0 {
+			return reasonPageLimit
+		}
+		if why := checkSearchPagination(args["page"], args["per_page"], len(args["__null_per_page__"]) > 0); why != allow {
+			return why
 		}
 	case "subscribe":
 		qs := args["query"]
@@ -291,6 +370,19 @@ func CheckRPCURI(method string, u *url.URL, form url.Values) Reason {
 		}
 		args[an] = vals
 	}
+	if name == "tx_search" || name == "block_search" {
+		for _, an := range []string{"page", "per_page"} {
+			if hasNonExactKey(query, an) || hasNonExactKey(form, an) {
+				args["__bad_page_key__"] = []string{"1"}
+			}
+			var raws []string
+			raws = append(raws, query[an]...)
+			raws = append(raws, form[an]...)
+			for _, r := range raws {
+				args[an] = append(args[an], unquoteRPCNumeric(r))
+			}
+		}
+	}
 	return checkMethodArgs(name, args)
 }
 
@@ -314,6 +406,33 @@ func stringArg(raw json.RawMessage) (string, bool) {
 	return s, true
 }
 
+// pageParamArg parses a JSON-RPC page or per_page parameter, accepting JSON
+// null (omitted), a JSON string, or a JSON number token. Non-scalar types
+// return ok=false.
+func pageParamArg(raw json.RawMessage) (string, bool, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return "", false, true
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return "", false, false
+		}
+		return s, true, true
+	}
+	if raw[0] == '-' || (raw[0] >= '0' && raw[0] <= '9') {
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err != nil || dec.More() {
+			return "", false, false
+		}
+		return string(n), true, true
+	}
+	return "", false, false
+}
+
 func paramsArgs(method string, params json.RawMessage) (map[string][]string, bool) {
 	names := argNames[method]
 	args := map[string][]string{}
@@ -322,29 +441,84 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 		args[names[0]] = []string{""}
 		return args, true
 	}
-	var m map[string]json.RawMessage
-	if json.Unmarshal(params, &m) == nil {
+	if params[0] == '{' {
+		dec := json.NewDecoder(bytes.NewReader(params))
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		if d, ok := tok.(json.Delim); !ok || d != '{' {
+			return nil, false
+		}
 		an := names[0]
-		var vals []string
-		if raw, ok := m[an]; ok {
-			s, ok := stringArg(raw)
+		hasExactPrimary := false
+		var lastExactPrimary string
+		var otherPrimaryVals []string
+		isSearch := method == "tx_search" || method == "block_search"
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return nil, false
+			}
+			key, ok := kt.(string)
 			if !ok {
 				return nil, false
 			}
-			vals = append(vals, s)
-		} else {
-			vals = append(vals, "")
-		}
-		for k, raw := range m {
-			if k != an && strings.EqualFold(strings.TrimSpace(k), an) {
-				if s, ok := stringArg(raw); ok {
-					vals = append(vals, s)
-				} else {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return nil, false
+			}
+			lk := strings.ToLower(strings.TrimSpace(key))
+			if lk == an {
+				s, ok := stringArg(raw)
+				if !ok {
 					return nil, false
+				}
+				if key == an {
+					if hasExactPrimary {
+						otherPrimaryVals = append(otherPrimaryVals, lastExactPrimary)
+					}
+					lastExactPrimary = s
+					hasExactPrimary = true
+				} else {
+					otherPrimaryVals = append(otherPrimaryVals, s)
+				}
+				continue
+			}
+			if isSearch && (lk == "page" || lk == "per_page") {
+				if key != lk {
+					args["__bad_page_key__"] = []string{"1"}
+					continue
+				}
+				s, present, ok := pageParamArg(raw)
+				if !ok {
+					return nil, false
+				}
+				if present {
+					args[lk] = append(args[lk], s)
+				} else if lk == "per_page" {
+					args["__null_per_page__"] = []string{"1"}
 				}
 			}
 		}
-		args[an] = vals
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		if d, ok := endTok.(json.Delim); !ok || d != '}' {
+			return nil, false
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			return nil, false
+		}
+		primaryVals := make([]string, 0, 1+len(otherPrimaryVals))
+		if hasExactPrimary {
+			primaryVals = append(primaryVals, lastExactPrimary)
+		} else {
+			primaryVals = append(primaryVals, "")
+		}
+		primaryVals = append(primaryVals, otherPrimaryVals...)
+		args[an] = primaryVals
 		return args, true
 	}
 	var a []json.RawMessage
@@ -358,6 +532,19 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 			return nil, false
 		}
 		args[names[0]] = []string{s}
+		if method == "tx_search" || method == "block_search" {
+			for i, name := range names {
+				if (name == "page" || name == "per_page") && i < len(a) {
+					v, present, ok := pageParamArg(a[i])
+					if !ok {
+						return nil, false
+					}
+					if present {
+						args[name] = []string{v}
+					}
+				}
+			}
+		}
 		return args, true
 	}
 	return nil, false
@@ -562,6 +749,9 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 	}
 	buckets, hasNonListing := collectSyntheticBuckets(computePaths)
 	v.ComputeContracts = append(v.ComputeContracts, buckets...)
+	if !hasNonListing {
+		return
+	}
 	for _, rawData := range dataVals {
 		b, ok := decodeABCIData(rawData, true)
 		if !ok {
@@ -861,8 +1051,45 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 		if !nonEmpty {
 			return reasonUnbounded
 		}
-		if overLimit(valuesFold(query, "limit"), txsPageLimitMax) {
+		if hasNonExactKey(query, "limit") || hasNonExactKey(query, "page") {
 			return reasonPageLimit
+		}
+		exactLimits := query["limit"]
+		if overLimit(exactLimits, txsPageLimitMax) {
+			return reasonPageLimit
+		}
+		pageVals := query["page"]
+		if len(pageVals) > 0 {
+			var maxLimit uint64
+			sawDefaultLimit := false
+			for _, s := range exactLimits {
+				if s == "" {
+					sawDefaultLimit = true
+					continue
+				}
+				n, err := strconv.ParseUint(s, 10, 64)
+				if err != nil {
+					return reasonPageLimit
+				}
+				if n == 0 {
+					sawDefaultLimit = true
+				} else if n > maxLimit {
+					maxLimit = n
+				}
+			}
+			effectiveLimit := maxLimit
+			if effectiveLimit == 0 || sawDefaultLimit {
+				effectiveLimit = uint64(txsPageLimitMax)
+			}
+			for _, s := range pageVals {
+				if s == "" {
+					continue
+				}
+				pg, ok := parseStrictPositiveUint(s)
+				if !ok || pageExceedsOffset(pg, effectiveLimit) {
+					return reasonPageLimit
+				}
+			}
 		}
 	}
 	if overLimit(valuesFold(query, "pagination.limit"), pageLimitMax(clean)) {
@@ -1243,6 +1470,9 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 		}
 		if clean == grpcWebTxsEvent {
 			bounded := false
+			var pages []uint64
+			var maxLimit uint64
+			sawZeroLimit := false
 			for _, f := range fields {
 				switch {
 				case (f.num == 1 || f.num == 6) && f.wire == 2:
@@ -1254,9 +1484,16 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 					if isUnboundedSearch(q) {
 						return reasonUnbounded
 					}
+				case f.num == 4 && f.wire == 0:
+					pages = append(pages, f.value)
 				case f.num == 5 && f.wire == 0:
 					if f.value > txsPageLimitMax {
 						return reasonPageLimit
+					}
+					if f.value == 0 {
+						sawZeroLimit = true
+					} else if f.value > maxLimit {
+						maxLimit = f.value
 					}
 				case f.num == 2 && f.wire == 2:
 					sub, ok := pbFields(f.bytes)
@@ -1277,6 +1514,17 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 			}
 			if !bounded {
 				return reasonUnbounded
+			}
+			if len(pages) > 0 {
+				effectiveLimit := maxLimit
+				if effectiveLimit == 0 || sawZeroLimit {
+					effectiveLimit = uint64(txsPageLimitMax)
+				}
+				for _, pg := range pages {
+					if pageExceedsOffset(pg, effectiveLimit) {
+						return reasonPageLimit
+					}
+				}
 			}
 			continue
 		}
@@ -1411,6 +1659,9 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	isCompute = true
 	buckets, hasNonListing := collectSyntheticBuckets(computePaths)
 	contracts = append(contracts, buckets...)
+	if !hasNonListing {
+		return isABCI, isCompute, invalid, contracts
+	}
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	for _, raw := range dataRaws {
 		b, ok := decodeABCIData(raw, true)
@@ -1448,6 +1699,9 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 		isCompute = true
 		buckets, hasNonListing := collectSyntheticBuckets(computePaths)
 		contracts = append(contracts, buckets...)
+		if !hasNonListing {
+			return true, true, false, contracts
+		}
 		for _, d := range valuesFold(query, "data") {
 			b, ok := decodeABCIData(d, false)
 			if !ok {
@@ -1485,14 +1739,16 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 			if isABCIComputePath(lastPath) {
 				isCompute = true
 				bucket := computeSyntheticBucket(lastPath)
-				c, ok := extractContractFromProtobuf(lastData)
-				if !ok {
-					return true, true, true, nil
-				}
 				if bucket != "" {
 					contracts = append(contracts, bucket)
-				} else if c != "" {
-					contracts = append(contracts, c)
+				} else {
+					c, ok := extractContractFromProtobuf(lastData)
+					if !ok {
+						return true, true, true, nil
+					}
+					if c != "" {
+						contracts = append(contracts, c)
+					}
 				}
 			}
 		}
