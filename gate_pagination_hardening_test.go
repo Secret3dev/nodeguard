@@ -545,7 +545,7 @@ func TestABCIQueryPaginationCapsGETPOSTWSAndLCD(t *testing.T) {
 	// Compute inspectRPCABCI treats quoted data="..." via JSON unquoting (matching CometBFT),
 	// so hex-looking quoted strings do not decode as hex, while JSON-escaped protobuf strings
 	// (e.g. \u000a) extract the true contract address cleanly.
-	contract := "secret1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq01" // 45 bytes == 0x2d == '-'
+	contract := testBech32Addr("secret", 45) // 45 bytes == 0x2d == '-'
 	if len(contract) != 45 {
 		t.Fatalf("test setup error: contract len=%d, want 45", len(contract))
 	}

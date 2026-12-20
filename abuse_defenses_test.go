@@ -27,7 +27,8 @@ func intPtr(v int) *int { return &v }
 // ---- 1. Per-contract extraction & abuse defenses ---------------------------
 
 func TestExtractContractAddress(t *testing.T) {
-	want := "secret1examplecontract00000000000000000000"
+	want := testBech32Addr("secret", 1)
+	decoy := testBech32Addr("secret", 2)
 	cases := []struct {
 		name string
 		path string
@@ -57,17 +58,17 @@ func TestExtractContractAddress(t *testing.T) {
 		},
 		{
 			name: "percent encoded contract prefix",
-			path: "/compute/v1beta1/query/%73ecret1examplecontract00000000000000000000/abcd",
+			path: "/compute/v1beta1/query/%73" + want[1:] + "/abcd",
 			want: want,
 		},
 		{
 			name: "double percent encoded contract prefix",
-			path: "/compute/v1beta1/query/%2573ecret1examplecontract00000000000000000000/abcd",
+			path: "/compute/v1beta1/query/%2573" + want[1:] + "/abcd",
 			want: want,
 		},
 		{
 			name: "invalid percent escape in query payload still decodes contract",
-			path: "/compute/v1beta1/query/%73ecret1examplecontract00000000000000000000/%ZZ",
+			path: "/compute/v1beta1/query/%73" + want[1:] + "/%ZZ",
 			want: want,
 		},
 		{
@@ -106,7 +107,7 @@ func TestExtractContractAddress(t *testing.T) {
 			name: "grpc-web binary field 1 last-value-wins",
 			path: "/secret.compute.v1beta1.Query/QuerySecretContract",
 			ct:   "application/grpc-web+proto",
-			body: grpcWebFrame(append(pbString(1, "secret1decoycontract000000000000000000000000"), pbString(1, strings.ToUpper(want))...)),
+			body: grpcWebFrame(append(pbString(1, decoy), pbString(1, strings.ToUpper(want))...)),
 			want: want,
 		},
 		{
@@ -117,9 +118,9 @@ func TestExtractContractAddress(t *testing.T) {
 			want: want,
 		},
 		{
-			name: "short non-bech32 segment ignored",
+			name: "short non-bech32 segment routed to fallback bucket",
 			path: "/compute/v1beta1/query/x/abcd",
-			want: "",
+			want: syntheticUnknownContractBucket,
 		},
 		{
 			name: "non-compute path ignored",
@@ -162,15 +163,15 @@ func TestPerContractConcurrencyCapAndIsolation(t *testing.T) {
 	}
 	_, _, lcdAddr := startGuard(t, cfg)
 
-	contractA := "secret1examplecontractaaaaaaaaaaaaaaaaaaaaaa"
-	contractB := "secret1examplecontractbbbbbbbbbbbbbbbbbbbbbb"
+	contractA := testBech32Addr("secret", 10)
+	contractB := testBech32Addr("secret", 11)
 
 	done := make(chan int, 2)
 	for i := 0; i < 2; i++ {
-		go func() {
-			code, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+contractA+"/abcd")
+		go func(idx int) {
+			code, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+contractA+"/abcd", fmt.Sprintf("198.51.100.%d", idx+1))
 			done <- code
-		}()
+		}(i)
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -235,7 +236,7 @@ func TestPerContractRPSAndBurst(t *testing.T) {
 	}
 	_, _, lcdAddr := startGuard(t, cfg)
 
-	contract := "secret1examplecontractratelimit000000000000"
+	contract := testBech32Addr("secret", 12)
 	for i := 0; i < 3; i++ {
 		code, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+contract+"/abcd")
 		if code != http.StatusOK {
@@ -405,7 +406,7 @@ func TestABCIGateGETAndJSONRPCSingleBatchAndFastPath(t *testing.T) {
 
 	// 1) GET /abci_query
 	go func() {
-		c, _, b := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"&data=0x01`)
+		c, _, b := httpGetIP(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"&data=0x01`, "198.51.100.11")
 		results <- struct {
 			status int
 			body   string
@@ -414,17 +415,11 @@ func TestABCIGateGETAndJSONRPCSingleBatchAndFastPath(t *testing.T) {
 	// 2) JSON-RPC single POST /
 	singlePayload := `{"jsonrpc":"2.0","id":11,"method":"abci_query","params":{"path":"/store/acc/key","data":"01"}}`
 	go func() {
-		resp, err := http.Post("http://"+rpcAddr+"/", "application/json", strings.NewReader(singlePayload))
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
+		c, _, b := httpPostIP(t, "http://"+rpcAddr+"/", "application/json", "198.51.100.12", []byte(singlePayload))
 		results <- struct {
 			status int
 			body   string
-		}{resp.StatusCode, string(b)}
+		}{c, b}
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -438,35 +433,25 @@ func TestABCIGateGETAndJSONRPCSingleBatchAndFastPath(t *testing.T) {
 	// 3) JSON-RPC batch POST / fills the single queue slot.
 	batchPayload := `[{"jsonrpc":"2.0","id":21,"method":"status"},{"jsonrpc":"2.0","id":22,"method":"abci_query","params":["/store/acc/key","01"]}]`
 	go func() {
-		resp, err := http.Post("http://"+rpcAddr+"/", "application/json", strings.NewReader(batchPayload))
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
+		c, _, b := httpPostIP(t, "http://"+rpcAddr+"/", "application/json", "198.51.100.13", []byte(batchPayload))
 		results <- struct {
 			status int
 			body   string
-		}{resp.StatusCode, string(b)}
+		}{c, b}
 	}()
 	time.Sleep(60 * time.Millisecond)
 
 	// 4) Overflow GET /abci_query -> 429 + Retry-After: 1
-	code, hdr, _ := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"`)
+	code, hdr, _ := httpGetIP(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"`, "198.51.100.14")
 	if code != http.StatusTooManyRequests || hdr.Get("Retry-After") != "1" {
 		t.Fatalf("GET abci_query overflow: %d Retry-After=%q", code, hdr.Get("Retry-After"))
 	}
 
 	// 5) Overflow JSON-RPC batch -> 429 + Retry-After: 1 + JSON-RPC batch error keeping IDs
-	resp, err := http.Post("http://"+rpcAddr+"/", "application/json", strings.NewReader(batchPayload))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ovBody, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") != "1" {
-		t.Fatalf("POST batch overflow: %d Retry-After=%q body=%s", resp.StatusCode, resp.Header.Get("Retry-After"), string(ovBody))
+	ovCode, ovHdr, ovBodyStr := httpPostIP(t, "http://"+rpcAddr+"/", "application/json", "198.51.100.15", []byte(batchPayload))
+	ovBody := []byte(ovBodyStr)
+	if ovCode != http.StatusTooManyRequests || ovHdr.Get("Retry-After") != "1" {
+		t.Fatalf("POST batch overflow: %d Retry-After=%q body=%s", ovCode, ovHdr.Get("Retry-After"), string(ovBody))
 	}
 	if !strings.Contains(string(ovBody), `"id":21`) || !strings.Contains(string(ovBody), `"id":22`) {
 		t.Fatalf("POST batch overflow missing IDs: %s", string(ovBody))
@@ -541,7 +526,7 @@ func TestABCIGateHotReloadPreservesInFlight(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		c, _, _ := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"`)
+		c, _, _ := httpGetIP(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"`, "198.51.100.21")
 		done <- c
 	}()
 	deadline := time.Now().Add(2 * time.Second)
@@ -554,7 +539,7 @@ func TestABCIGateHotReloadPreservesInFlight(t *testing.T) {
 	g.ProbeAll(context.Background())
 
 	// New abci_query goes to rpc2 and succeeds immediately.
-	code, _, _ := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"`)
+	code, _, _ := httpGetIP(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"`, "198.51.100.22")
 	if code != http.StatusOK {
 		t.Fatalf("post-reload abci_query on rpc2: %d", code)
 	}
@@ -1150,8 +1135,8 @@ func TestGRPCWebComputeLastFieldWinsAndRejectsInvalid(t *testing.T) {
 	}
 	_, _, lcdAddr := startGuard(t, cfg)
 
-	realAddr := "secret1realcontract00000000000000000000000"
-	decoyAddr := "secret1decoycontract0000000000000000000000"
+	realAddr := testBech32Addr("secret", 20)
+	decoyAddr := testBech32Addr("secret", 21)
 
 	// Hold 1 query for realAddr via REST.
 	done := make(chan int, 1)
@@ -1235,7 +1220,7 @@ func TestComputeInsideABCIQueryEnforcesPerContractAndComputeCaps(t *testing.T) {
 	}
 	_, rpcAddr, lcdAddr := startGuard(t, cfg)
 
-	contractA := "secret1examplecontractabci000000000000000001"
+	contractA := testBech32Addr("secret", 22)
 	pbPayload := pbString(1, contractA)
 	hexData := hex.EncodeToString(pbPayload)
 	b64Data := base64.StdEncoding.EncodeToString(pbPayload)
@@ -1421,7 +1406,7 @@ func TestWebSocketABCIGateConcurrencyAndCompute(t *testing.T) {
 		t.Fatalf("ws upgrades: %d %d %d", r1.StatusCode, r2.StatusCode, r3.StatusCode)
 	}
 
-	contractA := "secret1examplecontractws00000000000000000001"
+	contractA := testBech32Addr("secret", 23)
 	hexA := hex.EncodeToString(pbString(1, contractA))
 	qCompute := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":"/secret.compute.v1beta1.Query/QuerySecretContract","data":"%s"}}`, hexA)
 	qPlain := `{"jsonrpc":"2.0","id":2,"method":"abci_query","params":{"path":"/store/acc/key","data":"01"}}`
@@ -1601,7 +1586,7 @@ func TestOptionsCORSPreflightAndNonPreflightOptions(t *testing.T) {
 	}
 	_, rpcAddr, lcdAddr := startGuard(t, cfg)
 
-	contract := "secret1examplecontractoptions000000000000000"
+	contract := testBech32Addr("secret", 24)
 	// Consume the single contract burst token.
 	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+contract+"/abcd"); c != http.StatusOK {
 		t.Fatalf("initial compute GET: got %d, want 200", c)
@@ -2032,20 +2017,20 @@ func TestQueuedPinnedWSWaiterDoesNotBlockIdlePeer(t *testing.T) {
 	g, rpcAddr, _ := startGuard(t, cfg)
 
 	// Acquire backend A's single slot directly so A is full and B is idle.
-	bA, st := g.abciGate.acquireForBackend(context.Background(), rpcA.srv.URL, 0)
+	bA, st := g.abciGate.acquireForBackend(context.Background(), "", rpcA.srv.URL, 0)
 	if st != 0 || bA == nil {
 		t.Fatalf("failed to occupy backend A: status=%d", st)
 	}
-	defer g.abciGate.release(bA)
+	defer g.abciGate.release(bA, "")
 
 	// Queue a pinned waiter on full backend A.
 	pinCtx, pinCancel := context.WithCancel(context.Background())
 	defer pinCancel()
 	pinDone := make(chan int, 1)
 	go func() {
-		b, s := g.abciGate.acquireForBackend(pinCtx, rpcA.srv.URL, 0)
+		b, s := g.abciGate.acquireForBackend(pinCtx, "", rpcA.srv.URL, 0)
 		if b != nil {
-			g.abciGate.release(b)
+			g.abciGate.release(b, "")
 		}
 		pinDone <- s
 	}()

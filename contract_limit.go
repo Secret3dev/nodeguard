@@ -23,7 +23,49 @@ const (
 	syntheticComputeCodesBucket           = "__compute_codes__"
 	syntheticComputeContractsByCodeBucket = "__compute_contracts_by_code__"
 	syntheticTxSimulateBucket             = "__tx_simulate__"
+	syntheticUnknownContractBucket        = "__compute_unknown__"
+	bech32Charset                         = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 )
+
+var bech32Gen = [5]uint32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3}
+
+func bech32Polymod(values []byte) uint32 {
+	chk := uint32(1)
+	for _, v := range values {
+		top := chk >> 25
+		chk = ((chk & 0x1ffffff) << 5) ^ uint32(v)
+		for i := 0; i < 5; i++ {
+			if (top>>uint(i))&1 != 0 {
+				chk ^= bech32Gen[i]
+			}
+		}
+	}
+	return chk
+}
+
+func bech32HRPExpand(hrp string) []byte {
+	ret := make([]byte, 0, len(hrp)*2+1)
+	for i := 0; i < len(hrp); i++ {
+		ret = append(ret, hrp[i]>>5)
+	}
+	ret = append(ret, 0)
+	for i := 0; i < len(hrp); i++ {
+		ret = append(ret, hrp[i]&31)
+	}
+	return ret
+}
+
+func verifyBech32Checksum(hrp, data string) bool {
+	vals := bech32HRPExpand(hrp)
+	for i := 0; i < len(data); i++ {
+		idx := strings.IndexByte(bech32Charset, data[i])
+		if idx < 0 {
+			return false
+		}
+		vals = append(vals, byte(idx))
+	}
+	return bech32Polymod(vals) == 1
+}
 
 // decodePathLenient undoes up to 3 layers of percent-encoding, falling back to
 // per-segment unescaping when an unrelated segment contains a malformed escape.
@@ -52,13 +94,13 @@ func decodePathLenient(s string) string {
 	return s
 }
 
-// isContractAddr reports whether s looks like a normalized lowercase Bech32
-// contract address (<hrp>1<data>).
+// isContractAddr reports whether s is a normalized lowercase Bech32 contract
+// address (<hrp>1<data>) with a valid BIP-173 checksum.
 func isContractAddr(s string) bool {
 	if len(s) < 9 || len(s) > 128 {
 		return false
 	}
-	sep := strings.IndexByte(s, '1')
+	sep := strings.LastIndexByte(s, '1')
 	if sep < 2 || sep > 16 {
 		return false
 	}
@@ -72,13 +114,7 @@ func isContractAddr(s string) bool {
 			return false
 		}
 	}
-	for i := 0; i < len(data); i++ {
-		c := data[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return false
-		}
-	}
-	return true
+	return verifyBech32Checksum(hrp, data)
 }
 
 // isRawABCISimulatePath matches Cosmos SDK SplitABCIQueryPath semantics, which
@@ -277,7 +313,10 @@ func extractContractAddress(rawPath, contentType string, body []byte) (string, b
 	if strings.HasPrefix(clean, secretComputeDotPrefix) || strings.HasPrefix(clean, cosmwasmWasmDotPrefix) {
 		bucket := computeSyntheticBucket(clean)
 		if len(body) == 0 && strings.TrimSpace(contentType) == "" {
-			return bucket, false
+			if bucket != "" {
+				return bucket, false
+			}
+			return syntheticUnknownContractBucket, false
 		}
 		msgs, why := grpcWebMessages(contentType, body)
 		if why != allow {
@@ -296,7 +335,10 @@ func extractContractAddress(rawPath, contentType string, body []byte) (string, b
 		if bucket != "" {
 			return bucket, false
 		}
-		return contract, false
+		if contract != "" {
+			return contract, false
+		}
+		return syntheticUnknownContractBucket, false
 	}
 
 	if bucket := computeSyntheticBucket(clean); bucket != "" {
@@ -311,18 +353,21 @@ func extractContractAddress(rawPath, contentType string, body []byte) (string, b
 				return cand, false
 			}
 		}
-		return "", false
+		return syntheticUnknownContractBucket, false
 	}
 
 	if strings.HasPrefix(clean, secretComputePrefix) {
 		clean = strings.TrimPrefix(clean, "/secret")
 	}
 	if !strings.HasPrefix(clean, computePrefix) {
+		if clean == "/compute" || clean == "/secret/compute" || clean == "/cosmwasm/wasm" {
+			return syntheticUnknownContractBucket, false
+		}
 		return "", false
 	}
 	segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
 	if len(segs) < 4 || segs[0] != "compute" || !strings.HasPrefix(segs[1], "v") {
-		return "", false
+		return syntheticUnknownContractBucket, false
 	}
 	var cand string
 	switch segs[2] {
@@ -337,7 +382,7 @@ func extractContractAddress(rawPath, contentType string, body []byte) (string, b
 	if isContractAddr(cand) {
 		return cand, false
 	}
-	return "", false
+	return syntheticUnknownContractBucket, false
 }
 
 type contractEntry struct {

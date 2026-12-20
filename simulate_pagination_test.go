@@ -295,7 +295,7 @@ func TestSimulatePerBucketIsolationFromContracts(t *testing.T) {
 
 	// A distinct contract query is NOT blocked by __tx_simulate__ when node slots remain.
 	go func() {
-		c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/query/secret1examplecontractiso000000000000000001/abcd")
+		c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+testBech32Addr("secret", 60)+"/abcd", "198.51.100.71")
 		done <- c
 	}()
 	deadline = time.Now().Add(2 * time.Second)
@@ -582,8 +582,8 @@ func TestRPCTxAndBlockSearchPaginationBounds(t *testing.T) {
 // ---- cosmwasm.wasm.v1.Query and /cosmwasm/wasm/ compute routing ------------
 
 func TestCosmWasmComputeGateAndContractLimiter(t *testing.T) {
-	contractA := "cosmos1examplewasmcontract00000000000000000a"
-	contractB := "cosmos1examplewasmcontract00000000000000000b"
+	contractA := testBech32Addr("cosmos", 61)
+	contractB := testBech32Addr("cosmos", 62)
 	const grpcCT = "application/grpc-web+proto"
 
 	// Unit checks for isComputePath, isABCIComputePath, computeSyntheticBucket, extractContractAddress.
@@ -736,13 +736,8 @@ func TestCosmWasmComputeGateAndContractLimiter(t *testing.T) {
 
 	// Different contractB via gRPC-Web SmartContractState is admitted (reaches backend).
 	go func() {
-		resp, err := http.Post("http://"+lcdAddr+"/cosmwasm.wasm.v1.Query/SmartContractState", grpcCT, bytes.NewReader(frameB))
-		if err != nil {
-			done <- 0
-			return
-		}
-		resp.Body.Close()
-		done <- resp.StatusCode
+		c, _, _ := httpPostIP(t, "http://"+lcdAddr+"/cosmwasm.wasm.v1.Query/SmartContractState", grpcCT, "198.51.100.72", frameB)
+		done <- c
 	}()
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && lcd.cur.Load() < 2 {
