@@ -424,10 +424,6 @@ func isBoundedSearchClauses(kind string, clauses []string) bool {
 	return hasNarrow
 }
 
-func isUnboundedSearch(q string) bool {
-	return !isBoundedSearchClauses("tx", []string{q})
-}
-
 func uriArgCandidates(raw string) []string {
 	trimmed := strings.TrimSpace(raw)
 	out := []string{raw}

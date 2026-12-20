@@ -1209,37 +1209,39 @@ func isComputeClean(p string) bool {
 
 // ComputeSnapshot is the status of the compute gate on /_health.
 type ComputeSnapshot struct {
-	PerNodeMax          int                    `json:"per_node_max"`
-	QueueMax            int                    `json:"queue_max"`
-	Queued              int                    `json:"queued"`
-	HealthyBackends     int                    `json:"healthy_backends"`
-	Rejected429         uint64                 `json:"rejected_429"`
-	Rejected503         uint64                 `json:"rejected_503"`
-	PerContractMax      int                    `json:"per_contract_max,omitempty"`
-	PerContractRPS      float64                `json:"per_contract_rps,omitempty"`
-	PerContractBurst    int                    `json:"per_contract_burst,omitempty"`
-	ContractRejected429 uint64                 `json:"contract_rejected_429,omitempty"`
-	TrackedContracts    int                    `json:"tracked_contracts,omitempty"`
-	Backends            []ComputeBackendStatus `json:"backends"`
+	PerNodeMax               int                    `json:"per_node_max"`
+	QueueMax                 int                    `json:"queue_max"`
+	Queued                   int                    `json:"queued"`
+	HealthyBackends          int                    `json:"healthy_backends"`
+	Rejected429              uint64                 `json:"rejected_429"`
+	Rejected503              uint64                 `json:"rejected_503"`
+	PerContractMax           int                    `json:"per_contract_max,omitempty"`
+	PerContractRPS           float64                `json:"per_contract_rps,omitempty"`
+	PerContractBurst         int                    `json:"per_contract_burst,omitempty"`
+	ContractRejected429      uint64                 `json:"contract_rejected_429,omitempty"`
+	TrackedContracts         int                    `json:"tracked_contracts,omitempty"`
+	ContractLimiterEvictions uint64                 `json:"contract_limiter_evictions,omitempty"`
+	Backends                 []ComputeBackendStatus `json:"backends"`
 }
 
 func (cg *ComputeGate) snapshot() ComputeSnapshot {
 	pc := cg.getConfig()
 	gs := cg.ng.snapshot()
-	tracked, cRej := cg.contracts.stats()
+	tracked, cRej, cEvict := cg.contracts.stats()
 	return ComputeSnapshot{
-		PerNodeMax:          gs.PerNodeMax,
-		QueueMax:            gs.QueueMax,
-		Queued:              gs.Queued,
-		HealthyBackends:     gs.HealthyBackends,
-		Rejected429:         gs.Rejected429,
-		Rejected503:         gs.Rejected503,
-		PerContractMax:      pc.perContractMax,
-		PerContractRPS:      pc.perContractRPS,
-		PerContractBurst:    pc.perContractBurst,
-		ContractRejected429: cRej,
-		TrackedContracts:    tracked,
-		Backends:            gs.Backends,
+		PerNodeMax:               gs.PerNodeMax,
+		QueueMax:                 gs.QueueMax,
+		Queued:                   gs.Queued,
+		HealthyBackends:          gs.HealthyBackends,
+		Rejected429:              gs.Rejected429,
+		Rejected503:              gs.Rejected503,
+		PerContractMax:           pc.perContractMax,
+		PerContractRPS:           pc.perContractRPS,
+		PerContractBurst:         pc.perContractBurst,
+		ContractRejected429:      cRej,
+		TrackedContracts:         tracked,
+		ContractLimiterEvictions: cEvict,
+		Backends:                 gs.Backends,
 	}
 }
 

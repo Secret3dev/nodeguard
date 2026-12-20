@@ -123,7 +123,7 @@ See [`config.example.json`](config.example.json). Changes are picked up automati
 }
 ```
 
-`GET /_health` on either loopback listener returns JSON backend, gate, per-contract, User-Agent limiter, and per-pool status. This endpoint is restricted to direct loopback connections (requests arriving with forwarding headers get `404`).
+`GET /_health` on either loopback listener returns JSON backend, gate (compute, RPC ABCI, and LCD ABCI), per-contract, block reason, User-Agent limiter, and per-pool status. This endpoint is restricted to direct loopback connections (requests arriving with forwarding headers get `404`).
 
 ## Systemd install
 
