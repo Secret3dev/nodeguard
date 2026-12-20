@@ -43,6 +43,10 @@ func TestSimulatePathClassificationAndBucket(t *testing.T) {
 		"/app/simulate",
 		"/app/simulate/",
 		"/app/simulate/tx",
+		"/app/simulate/..",
+		"/app/simulate/../../x",
+		"/app/simulate/%2e%2e/x",
+		"/app/simulate/../store/acc/key",
 		"/APP/SIMULATE",
 		"/app/%73imulate",
 		"/cosmos.tx.v1beta1.Service/Simulate",
@@ -57,7 +61,6 @@ func TestSimulatePathClassificationAndBucket(t *testing.T) {
 
 	for _, p := range []string{
 		"/app/simulatex",
-		"/app/simulate/../store/acc/key",
 		"/cosmos/tx/v1beta1/txs",
 		"/cosmos/tx/v1beta1/simulatex",
 		"/cosmos.tx.v1beta1.Service/BroadcastTx",
@@ -73,14 +76,16 @@ func TestSimulatePathClassificationAndBucket(t *testing.T) {
 		}
 	}
 
-	// Non-protobuf tx bytes on /app/simulate abci_query must still map to
-	// syntheticTxSimulateBucket without being rejected as malformed contract protobuf.
-	v := CheckJSONRPC([]byte(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":"/app/simulate","data":"0102"}}`))
-	if v.Reason != allow || !v.HasABCIQuery || !v.HasComputeABCI || v.InvalidComputeData {
-		t.Fatalf("JSON-RPC /app/simulate verdict = %+v, want allowed compute abci_query", v)
-	}
-	if len(v.ComputeContracts) != 1 || v.ComputeContracts[0] != syntheticTxSimulateBucket {
-		t.Fatalf("JSON-RPC /app/simulate contracts = %v, want [%s]", v.ComputeContracts, syntheticTxSimulateBucket)
+	// Non-protobuf tx bytes on /app/simulate and dot-segment trailing paths
+	// map to syntheticTxSimulateBucket without being rejected as malformed protobuf.
+	for _, p := range []string{"/app/simulate", "/app/simulate/..", "/app/simulate/../../x", "/app/simulate/%2e%2e/x", "/app/simulate/../store/acc/key"} {
+		v := CheckJSONRPC([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":%q,"data":"0102"}}`, p)))
+		if v.Reason != allow || !v.HasABCIQuery || !v.HasComputeABCI || v.InvalidComputeData {
+			t.Fatalf("JSON-RPC %s verdict = %+v, want allowed compute abci_query", p, v)
+		}
+		if len(v.ComputeContracts) != 1 || v.ComputeContracts[0] != syntheticTxSimulateBucket {
+			t.Fatalf("JSON-RPC %s contracts = %v, want [%s]", p, v.ComputeContracts, syntheticTxSimulateBucket)
+		}
 	}
 
 	// Batch containing /app/simulate abci_query is rejected as a compute batch.
@@ -809,5 +814,79 @@ func TestSimulatePerBucketRPSAndPaginationHTTP(t *testing.T) {
 	}
 	if c, _, _ := httpGet(t, "http://"+rpcAddr+`/block_search?query="block.height=5"&page=102`); c != http.StatusBadRequest {
 		t.Fatalf("RPC block_search page=102: got %d, want 400", c)
+	}
+}
+
+func TestParamsArgsSubscribeLastExactQueryFirst(t *testing.T) {
+	cases := []struct {
+		name      string
+		params    string
+		wantFirst string
+		wantLen   int
+	}{
+		{
+			name:      "mixed case before exact query",
+			params:    `{"Query":"tm.event='Tx'","query":"tm.event='NewBlock'"}`,
+			wantFirst: "tm.event='NewBlock'",
+			wantLen:   2,
+		},
+		{
+			name:      "duplicate exact query last wins",
+			params:    `{"query":"tm.event='Tx'","query":"tm.event='NewBlock'"}`,
+			wantFirst: "tm.event='NewBlock'",
+			wantLen:   2,
+		},
+		{
+			name:      "exact query before mixed case",
+			params:    `{"query":"tm.event='NewBlock'","Query":"tm.event='Tx'"}`,
+			wantFirst: "tm.event='NewBlock'",
+			wantLen:   2,
+		},
+	}
+	for _, tc := range cases {
+		args, ok := paramsArgs("subscribe", json.RawMessage(tc.params))
+		if !ok {
+			t.Fatalf("%s: paramsArgs returned ok=false", tc.name)
+		}
+		if len(args["query"]) != tc.wantLen || args["query"][0] != tc.wantFirst {
+			t.Fatalf("%s: args[query] = %v, want len %d with first %q", tc.name, args["query"], tc.wantLen, tc.wantFirst)
+		}
+		v := CheckJSONRPC([]byte(`{"jsonrpc":"2.0","id":1,"method":"subscribe","params":` + tc.params + `}`))
+		if v.Reason != allow || len(v.SubOps) != 1 || v.SubOps[0].query != tc.wantFirst {
+			t.Fatalf("%s: CheckJSONRPC = (reason=%q subOps=%+v), want allow and query %q", tc.name, v.Reason, v.SubOps, tc.wantFirst)
+		}
+	}
+
+	// Unbounded earlier or mixed-case query values are still rejected.
+	for _, params := range []string{
+		`{"Query":"tx.height>0","query":"tm.event='NewBlock'"}`,
+		`{"query":"tx.height>0","query":"tm.event='NewBlock'"}`,
+	} {
+		v := CheckJSONRPC([]byte(`{"jsonrpc":"2.0","id":1,"method":"subscribe","params":` + params + `}`))
+		if v.Reason != reasonSubscribe {
+			t.Fatalf("subscribe %s: got %q, want %q", params, v.Reason, reasonSubscribe)
+		}
+	}
+
+	// End-to-end WebSocket session enforces the per-session subscription cap
+	// against the effective exact query even when a mixed-case or duplicate key precedes it.
+	rpc := newFakeRPC(t)
+	_, rpcAddr, _ := startGuard(t, testConfig(t, []string{rpc.srv.URL}, nil))
+	wsCli, wsResp := dialGuard(t, rpcAddr, "", "")
+	if wsResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("ws dial status: %d", wsResp.StatusCode)
+	}
+	for i := 1; i <= maxWSSubscriptionsPerSession; i++ {
+		msg := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"subscribe","params":{"Query":"tm.event='Tx'","query":"tm.event='NewBlock' AND tx.height=%d"}}`, i, i)
+		out := wsCli.call(msg)
+		if _, hasErr := out["error"]; hasErr {
+			t.Fatalf("subscribe #%d failed: %v", i, out)
+		}
+	}
+	overMsg := fmt.Sprintf(`{"jsonrpc":"2.0","id":99,"method":"subscribe","params":{"query":"tm.event='Tx'","query":"tm.event='NewBlock' AND tx.height=%d"}}`, maxWSSubscriptionsPerSession+1)
+	overOut := wsCli.call(overMsg)
+	errObj, ok := overOut["error"].(map[string]any)
+	if !ok || errObj["data"] != string(reasonSubscribeCap) {
+		t.Fatalf("subscribe over cap = %v, want %q", overOut, reasonSubscribeCap)
 	}
 }

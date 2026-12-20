@@ -452,7 +452,8 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 		}
 		an := names[0]
 		hasExactPrimary := false
-		var primaryVals []string
+		var lastExactPrimary string
+		var otherPrimaryVals []string
 		isSearch := method == "tx_search" || method == "block_search"
 		for dec.More() {
 			kt, err := dec.Token()
@@ -474,9 +475,14 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 					return nil, false
 				}
 				if key == an {
+					if hasExactPrimary {
+						otherPrimaryVals = append(otherPrimaryVals, lastExactPrimary)
+					}
+					lastExactPrimary = s
 					hasExactPrimary = true
+				} else {
+					otherPrimaryVals = append(otherPrimaryVals, s)
 				}
-				primaryVals = append(primaryVals, s)
 				continue
 			}
 			if isSearch && (lk == "page" || lk == "per_page") {
@@ -505,9 +511,13 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 			return nil, false
 		}
-		if !hasExactPrimary {
-			primaryVals = append([]string{""}, primaryVals...)
+		primaryVals := make([]string, 0, 1+len(otherPrimaryVals))
+		if hasExactPrimary {
+			primaryVals = append(primaryVals, lastExactPrimary)
+		} else {
+			primaryVals = append(primaryVals, "")
 		}
+		primaryVals = append(primaryVals, otherPrimaryVals...)
 		args[an] = primaryVals
 		return args, true
 	}

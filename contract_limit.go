@@ -81,9 +81,27 @@ func isContractAddr(s string) bool {
 	return true
 }
 
+// isRawABCISimulatePath matches Cosmos SDK SplitABCIQueryPath semantics, which
+// splits on '/' without path cleaning or percent-decoding and dispatches to
+// simulation whenever the first two path segments are "app" and "simulate".
+func isRawABCISimulatePath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	for _, cand := range []string{s, decodePathLenient(s)} {
+		trimmed := strings.TrimPrefix(cand, "/")
+		segs := strings.Split(trimmed, "/")
+		if len(segs) >= 2 && strings.EqualFold(segs[0], "app") && strings.EqualFold(segs[1], "simulate") {
+			return true
+		}
+	}
+	return false
+}
+
 // isABCIComputePath reports whether an abci_query path targets a compute,
 // CosmWasm, or transaction simulation handler.
 func isABCIComputePath(p string) bool {
+	if isRawABCISimulatePath(p) {
+		return true
+	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(p))))
 	return strings.HasPrefix(clean, secretComputeDotPrefix) ||
 		strings.HasPrefix(clean, "/compute.") ||
@@ -167,6 +185,9 @@ func decodeABCIData(raw string, preferHex bool) ([]byte, bool) {
 // single contract, so they remain bounded under ComputeGate without unbounded
 // LRU key cardinality.
 func computeSyntheticBucket(rawPath string) string {
+	if isRawABCISimulatePath(rawPath) {
+		return syntheticTxSimulateBucket
+	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(rawPath))))
 	if clean == lcdTxSimulatePath || clean == grpcWebTxSimulatePath ||
 		clean == abciSimulatePath || strings.HasPrefix(clean, abciSimulatePrefix) {
