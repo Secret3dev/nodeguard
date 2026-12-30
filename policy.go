@@ -1002,6 +1002,7 @@ type RPCVerdict struct {
 	HasSearch          bool
 	HasHeavyRPC        bool
 	HasComputeABCI     bool
+	HasSimulateABCI    bool
 	HasSubOp           bool
 	ComputeContracts   []string
 	InvalidComputeData bool
@@ -1262,10 +1263,25 @@ func inspectJSONRPCABCI(req rpcRequest, v *RPCVerdict) {
 		return
 	}
 	var computePaths []string
+	hasSim := false
 	for _, p := range args["path"] {
+		if isABCISimulatePath(p) {
+			hasSim = true
+		}
 		if isABCIComputePath(p) {
 			computePaths = append(computePaths, p)
 		}
+	}
+	if hasSim {
+		v.HasSimulateABCI = true
+		if len(computePaths) > 0 {
+			v.InvalidComputeData = true
+			if v.Reason == allow {
+				v.Reason = reasonParse
+			}
+			return
+		}
+		return
 	}
 	if len(computePaths) == 0 {
 		return
@@ -1442,7 +1458,7 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 		}
 	}
 	v.TotalReqs = totalReqs
-	if abciCount+searchCount+heavyCount > 1 || (v.HasComputeABCI && (v.Batch || totalReqs > 1)) {
+	if abciCount+searchCount+heavyCount > 1 || ((v.HasComputeABCI || v.HasSimulateABCI) && (v.Batch || totalReqs > 1)) {
 		if v.Reason == allow {
 			v.Reason = reasonBatchABCI
 		}
@@ -1538,6 +1554,10 @@ var unboundedPaginatedRESTPaths = []*regexp.Regexp{
 	regexp.MustCompile(`^/cosmwasm/wasm/v1/code$`),
 	regexp.MustCompile(`^/cosmwasm/wasm/v1/code/[^/]+/contracts$`),
 	regexp.MustCompile(`^/cosmwasm/wasm/v1/contract/[^/]+/(?:history|state)$`),
+	regexp.MustCompile(`^/secret/checkpoint(?:/v1(?:beta1)?)?/(?:tips|heads|writers)$`),
+	regexp.MustCompile(`^/secret/host(?:/v1(?:beta1)?)?/(?:hosts|seats|placements)$`),
+	regexp.MustCompile(`^/secret/program(?:/v1(?:beta1)?)?/(?:programs|os_image_proposals)$`),
+	regexp.MustCompile(`^/secret/cron(?:/v1(?:beta1)?)?/schedule$`),
 }
 
 func isUnboundedPaginatedRESTPath(p string) bool {
@@ -2095,6 +2115,24 @@ var unboundedPaginatedGRPCPageField = map[string]uint64{
 	"/cosmwasm.wasm.v1.query/contracthistory":                     2,
 	"/cosmwasm.wasm.v1.query/contractsbycode":                     2,
 	"/cosmwasm.wasm.v1.query/codes":                               1,
+	"/secret.checkpoint.query/checkpointtips":                     1,
+	"/secret.checkpoint.query/freshheads":                         1,
+	"/secret.checkpoint.query/writers":                            1,
+	"/secret.checkpoint.v1.query/checkpointtips":                  1,
+	"/secret.checkpoint.v1.query/freshheads":                      1,
+	"/secret.checkpoint.v1.query/writers":                         1,
+	"/secret.host.query/hosts":                                    1,
+	"/secret.host.query/seats":                                    1,
+	"/secret.host.query/placements":                               1,
+	"/secret.host.v1.query/hosts":                                 1,
+	"/secret.host.v1.query/seats":                                 1,
+	"/secret.host.v1.query/placements":                            1,
+	"/secret.program.query/programs":                              1,
+	"/secret.program.query/osimageproposals":                      1,
+	"/secret.program.v1.query/programs":                           1,
+	"/secret.program.v1.query/osimageproposals":                   1,
+	"/secret.cron.query/schedules":                                1,
+	"/secret.cron.v1.query/schedules":                             1,
 }
 
 func isGRPCQueryPath(rawPath string) (string, bool) {
@@ -2580,14 +2618,20 @@ func CheckRPC(withBody bool, method, uri, contentType string, body []byte) (Reas
 
 // inspectRPCABCI determines whether an RPC HTTP request invokes abci_query
 // (via URI /abci_query or JSON-RPC single/batch body), whether it targets a
-// compute query path, any extracted contract addresses, and whether compute
-// protobuf data was malformed.
-func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isCompute, invalid bool, contracts []string) {
+// compute query path or transaction simulation path, any extracted contract
+// addresses, and whether compute protobuf data was malformed.
+func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isCompute, isSimulate, invalid bool, contracts []string) {
 	if v != nil && v.HasABCIQuery {
 		isABCI = true
+		if v.HasSimulateABCI {
+			isSimulate = true
+			if v.InvalidComputeData {
+				invalid = true
+			}
+		}
 		if v.HasComputeABCI {
 			isCompute = true
-			invalid = v.InvalidComputeData
+			invalid = invalid || v.InvalidComputeData
 			contracts = append(contracts, v.ComputeContracts...)
 		}
 	}
@@ -2597,7 +2641,10 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	}
 	clean := cleanRPCPath(rawPath)
 	if clean != "/abci_query" {
-		return isABCI, isCompute, invalid, contracts
+		if isCompute && isSimulate {
+			return isABCI, isCompute, isSimulate, true, nil
+		}
+		return isABCI, isCompute, isSimulate, invalid, contracts
 	}
 	isABCI = true
 	query, _ := url.ParseQuery(r.URL.RawQuery)
@@ -2606,30 +2653,39 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	var computePaths []string
 	for _, raw := range pathRaws {
 		for _, cand := range uriArgCandidates(raw) {
+			if isABCISimulatePath(cand) {
+				isSimulate = true
+			}
 			if isABCIComputePath(cand) {
 				computePaths = append(computePaths, cand)
 			}
 		}
 	}
+	if isSimulate {
+		if len(computePaths) > 0 || isCompute {
+			return true, true, true, true, nil
+		}
+		return true, false, true, invalid, nil
+	}
 	if len(computePaths) == 0 {
-		return isABCI, isCompute, invalid, contracts
+		return isABCI, isCompute, isSimulate, invalid, contracts
 	}
 	isCompute = true
 	buckets, hasNonListing := collectSyntheticBuckets(computePaths)
 	contracts = append(contracts, buckets...)
 	if !hasNonListing {
-		return isABCI, isCompute, invalid, contracts
+		return isABCI, isCompute, false, invalid, contracts
 	}
 	dataRaws := append(valuesFold(query, "data"), valuesFold(form, "data")...)
 	foundContract := false
 	for _, raw := range dataRaws {
 		b, ok := decodeRPCURIData(raw)
 		if !ok {
-			return true, true, true, nil
+			return true, true, false, true, nil
 		}
 		c, ok := extractContractFromProtobuf(b)
 		if !ok {
-			return true, true, true, nil
+			return true, true, false, true, nil
 		}
 		if hasNonListing && c != "" {
 			contracts = append(contracts, c)
@@ -2639,41 +2695,51 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	if hasNonListing && !foundContract {
 		contracts = append(contracts, syntheticUnknownContractBucket)
 	}
-	return isABCI, isCompute, invalid, contracts
+	return isABCI, isCompute, false, invalid, contracts
 }
 
 // inspectLCDABCI determines whether an LCD request targets REST abci_query or
-// gRPC-Web ABCIQuery, whether the inner path targets a compute query, and any
-// contract addresses or synthetic bucket keys extracted from its parameters.
-func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI, isCompute, invalid bool, contracts []string) {
+// gRPC-Web ABCIQuery, whether the inner path targets a compute query or
+// transaction simulation, and any contract addresses or synthetic bucket keys
+// extracted from its parameters.
+func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI, isCompute, isSimulate, invalid bool, contracts []string) {
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	switch clean {
 	case lcdABCIQueryPath:
 		query, _ := url.ParseQuery(rawQuery)
 		var computePaths []string
 		for _, p := range valuesFold(query, "path") {
+			if isABCISimulatePath(p) {
+				isSimulate = true
+			}
 			if isABCIComputePath(p) {
 				computePaths = append(computePaths, p)
 			}
 		}
+		if isSimulate {
+			if len(computePaths) > 0 {
+				return true, true, true, true, nil
+			}
+			return true, false, true, false, nil
+		}
 		if len(computePaths) == 0 {
-			return true, false, false, nil
+			return true, false, false, false, nil
 		}
 		isCompute = true
 		buckets, hasNonListing := collectSyntheticBuckets(computePaths)
 		contracts = append(contracts, buckets...)
 		if !hasNonListing {
-			return true, true, false, contracts
+			return true, true, false, false, contracts
 		}
 		foundContract := false
 		for _, d := range valuesFold(query, "data") {
 			b, ok := decodeABCIData(d, false)
 			if !ok {
-				return true, true, true, nil
+				return true, true, false, true, nil
 			}
 			c, ok := extractContractFromProtobuf(b)
 			if !ok {
-				return true, true, true, nil
+				return true, true, false, true, nil
 			}
 			if hasNonListing && c != "" {
 				contracts = append(contracts, c)
@@ -2683,16 +2749,16 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 		if hasNonListing && !foundContract {
 			contracts = append(contracts, syntheticUnknownContractBucket)
 		}
-		return true, true, false, contracts
+		return true, true, false, false, contracts
 	case grpcWebABCIQuery:
 		msgs, why := grpcWebMessages(contentType, body)
 		if why != allow {
-			return true, false, true, nil
+			return true, false, false, true, nil
 		}
 		for _, m := range msgs {
 			fields, ok := pbFields(m)
 			if !ok {
-				return true, false, true, nil
+				return true, false, false, true, nil
 			}
 			var lastPath string
 			var lastData []byte
@@ -2704,6 +2770,10 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 					lastData = f.bytes
 				}
 			}
+			if isABCISimulatePath(lastPath) {
+				isSimulate = true
+				continue
+			}
 			if isABCIComputePath(lastPath) {
 				isCompute = true
 				bucket := computeSyntheticBucket(lastPath)
@@ -2712,7 +2782,7 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 				} else {
 					c, ok := extractContractFromProtobuf(lastData)
 					if !ok {
-						return true, true, true, nil
+						return true, true, false, true, nil
 					}
 					if c != "" {
 						contracts = append(contracts, c)
@@ -2722,9 +2792,12 @@ func inspectLCDABCI(rawPath, rawQuery, contentType string, body []byte) (isABCI,
 				}
 			}
 		}
-		return true, isCompute, false, contracts
+		if isCompute && isSimulate {
+			return true, true, true, true, nil
+		}
+		return true, isCompute, isSimulate, false, contracts
 	}
-	return false, false, false, nil
+	return false, false, false, false, nil
 }
 
 func isFormContentType(ct string) bool {

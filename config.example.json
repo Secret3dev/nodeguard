@@ -38,6 +38,26 @@
     "backend_timeout_ms": 30000
   },
 
+  "simulate": {
+    "per_node_max": 16,
+    "queue_max": 128,
+    "queue_timeout_ms": 12000,
+    "backend_timeout_ms": 30000,
+    "per_ip_rps": 5.0,
+    "per_ip_burst": 15,
+    "per_ip_max": 4,
+    "global_max": 0
+  },
+
+  "cache": {
+    "enabled": true,
+    "max_bytes": 67108864,
+    "max_entry_bytes": 2097152,
+    "short_ttl_ms": 1500,
+    "medium_ttl_ms": 8000,
+    "immutable_ttl_ms": 600000
+  },
+
   "ua_rate_limits": [],
 
   "health_interval_ms": 10000,

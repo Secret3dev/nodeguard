@@ -35,6 +35,13 @@ const (
 	defaultPerNodeMax       = 5
 	HardABCIPerNodeCap      = 32
 	defaultABCIPerNodeMax   = 4
+	HardSimulatePerNodeCap  = 64
+	defaultSimulatePerNode  = 16
+	defaultSimulateQueueMax = 128
+	defaultSimulatePerIPRPS = 5.0
+	defaultSimulatePerIPBst = 15
+	defaultSimulatePerIPMax = 4
+	maxSimulateGlobalMax    = 10000
 	defaultQueueMax         = 64
 	defaultQueueTimeoutMS   = 12000
 	defaultBackendTimeoutMS = 30000
@@ -42,6 +49,15 @@ const (
 	defaultHealthTimeoutMS  = 3000
 	maxQueueMax             = 10000
 	maxTimeoutMS            = 600000
+
+	defaultCacheMaxBytes      = int64(64 << 20) // 64 MiB bounded micro-cache
+	maxCacheMaxBytes          = int64(2 << 30)  // 2 GiB upper bound
+	defaultCacheMaxEntryBytes = int64(2 << 20)  // 2 MiB max cached response
+	maxCacheMaxEntryBytes     = int64(8 << 20)  // 8 MiB upper bound
+	defaultCacheShortTTLMS    = 1500            // 1.5s
+	defaultCacheMediumTTLMS   = 8000            // 8s
+	defaultCacheImmutableMS   = 600000          // 10m
+	maxCacheImmutableMS       = 3600000         // 1h
 
 	defaultHealthFailThreshold = 3
 	minHealthFailThreshold     = 1
@@ -83,14 +99,41 @@ type ABCIConfig struct {
 	BackendTimeoutMS int  `json:"backend_timeout_ms"`
 }
 
+// SimulateConfig holds dedicated concurrency and per-IP token-bucket settings
+// for transaction simulation endpoints (/cosmos/tx/v1beta1/simulate,
+// /cosmos.tx.v1beta1.Service/Simulate, and /app/simulate), decoupled from
+// compute per-contract limits.
+type SimulateConfig struct {
+	PerNodeMax       int      `json:"per_node_max"`
+	QueueMax         *int     `json:"queue_max,omitempty"`
+	QueueTimeoutMS   int      `json:"queue_timeout_ms"`
+	BackendTimeoutMS int      `json:"backend_timeout_ms"`
+	PerIPRPS         *float64 `json:"per_ip_rps,omitempty"`
+	PerIPBurst       int      `json:"per_ip_burst,omitempty"`
+	PerIPMax         *int     `json:"per_ip_max,omitempty"`
+	GlobalMax        int      `json:"global_max,omitempty"`
+}
+
+// CacheConfig holds bounded singleflight micro-cache settings for read-only
+// RPC and LCD routes.
+type CacheConfig struct {
+	Enabled        *bool `json:"enabled,omitempty"`
+	MaxBytes       int64 `json:"max_bytes,omitempty"`
+	MaxEntryBytes  int64 `json:"max_entry_bytes,omitempty"`
+	ShortTTLMS     int   `json:"short_ttl_ms,omitempty"`
+	MediumTTLMS    int   `json:"medium_ttl_ms,omitempty"`
+	ImmutableTTLMS int   `json:"immutable_ttl_ms,omitempty"`
+}
+
 // PoolConfig defines one named backend pool for host-routed multi-pool setups.
 type PoolConfig struct {
-	RPCBackends []BackendEntry `json:"rpc_backends"`
-	LCDBackends []BackendEntry `json:"lcd_backends"`
-	Compute     *ComputeConfig `json:"compute,omitempty"`
-	ABCI        *ABCIConfig    `json:"abci,omitempty"`
-	WSMax       int            `json:"ws_max,omitempty"`
-	WSPerIP     int            `json:"ws_per_ip,omitempty"`
+	RPCBackends []BackendEntry  `json:"rpc_backends"`
+	LCDBackends []BackendEntry  `json:"lcd_backends"`
+	Compute     *ComputeConfig  `json:"compute,omitempty"`
+	ABCI        *ABCIConfig     `json:"abci,omitempty"`
+	Simulate    *SimulateConfig `json:"simulate,omitempty"`
+	WSMax       int             `json:"ws_max,omitempty"`
+	WSPerIP     int             `json:"ws_per_ip,omitempty"`
 }
 
 // HostConfig maps a public Host header to a named pool and per-host options.
@@ -163,6 +206,8 @@ type Config struct {
 	MaxInflightReplyBytes int64                 `json:"max_inflight_reply_bytes,omitempty"`
 	Compute               ComputeConfig         `json:"compute"`
 	ABCI                  ABCIConfig            `json:"abci"`
+	Simulate              SimulateConfig        `json:"simulate"`
+	Cache                 CacheConfig           `json:"cache"`
 	UARateLimits          []UARateLimitRule     `json:"ua_rate_limits,omitempty"`
 
 	HealthIntervalMS    int  `json:"health_interval_ms"`
@@ -193,12 +238,33 @@ type parsedABCI struct {
 	backendTimeout time.Duration
 }
 
+type parsedSimulate struct {
+	perNodeMax     int
+	queueMax       int
+	queueTimeout   time.Duration
+	backendTimeout time.Duration
+	perIPRPS       float64
+	perIPBurst     int
+	perIPMax       int
+	globalMax      int
+}
+
+type parsedCache struct {
+	enabled       bool
+	maxBytes      int64
+	maxEntryBytes int64
+	shortTTL      time.Duration
+	mediumTTL     time.Duration
+	immutableTTL  time.Duration
+}
+
 type parsedPool struct {
 	name           string
 	rpcBackends    []*parsedBackend
 	lcdBackends    []*parsedBackend
 	compute        parsedCompute
 	abci           parsedABCI
+	simulate       parsedSimulate
 	wsMax          int
 	effectiveWSMax int
 	wsPerIP        int
@@ -244,6 +310,8 @@ type settings struct {
 	backendTimeout time.Duration
 	compute        parsedCompute
 	abci           parsedABCI
+	simulate       parsedSimulate
+	cache          parsedCache
 
 	uaRules []parsedUARule
 
@@ -419,6 +487,125 @@ func parseABCIConfig(prefix string, c ABCIConfig, defaultBackendTimeout time.Dur
 		return pa, err
 	}
 	return pa, nil
+}
+
+func parseSimulateConfig(prefix string, c SimulateConfig, defaultBackendTimeout time.Duration) (parsedSimulate, error) {
+	var ps parsedSimulate
+	var err error
+	ps.perNodeMax = c.PerNodeMax
+	if ps.perNodeMax == 0 {
+		ps.perNodeMax = defaultSimulatePerNode
+	}
+	if ps.perNodeMax < 1 || ps.perNodeMax > HardSimulatePerNodeCap {
+		return ps, fmt.Errorf("%s.per_node_max %d is outside 1..%d", prefix, ps.perNodeMax, HardSimulatePerNodeCap)
+	}
+	ps.queueMax = defaultSimulateQueueMax
+	if c.QueueMax != nil {
+		ps.queueMax = *c.QueueMax
+	}
+	if ps.queueMax < 0 || ps.queueMax > maxQueueMax {
+		return ps, fmt.Errorf("%s.queue_max %d is outside 0..%d", prefix, ps.queueMax, maxQueueMax)
+	}
+	if ps.queueTimeout, err = msField(prefix+".queue_timeout_ms", c.QueueTimeoutMS, defaultQueueTimeoutMS); err != nil {
+		return ps, err
+	}
+	defTimeoutMS := int(defaultBackendTimeout / time.Millisecond)
+	if defTimeoutMS < 1 {
+		defTimeoutMS = defaultBackendTimeoutMS
+	}
+	if ps.backendTimeout, err = msField(prefix+".backend_timeout_ms", c.BackendTimeoutMS, defTimeoutMS); err != nil {
+		return ps, err
+	}
+
+	rpsOmitted := c.PerIPRPS == nil
+	if rpsOmitted {
+		ps.perIPRPS = defaultSimulatePerIPRPS
+	} else {
+		rps := *c.PerIPRPS
+		if math.IsNaN(rps) || math.IsInf(rps, 0) || rps < 0 || rps > maxRateLimitRPS {
+			return ps, fmt.Errorf("%s.per_ip_rps %v is outside 0..%.0f", prefix, rps, maxRateLimitRPS)
+		}
+		ps.perIPRPS = rps
+	}
+
+	if c.PerIPBurst < 0 || c.PerIPBurst > maxRateLimitBurst {
+		return ps, fmt.Errorf("%s.per_ip_burst %d is outside 0..%d", prefix, c.PerIPBurst, maxRateLimitBurst)
+	}
+	if c.PerIPBurst > 0 && ps.perIPRPS == 0 {
+		return ps, fmt.Errorf("%s.per_ip_burst requires %s.per_ip_rps > 0", prefix, prefix)
+	}
+	ps.perIPBurst = c.PerIPBurst
+	if ps.perIPRPS > 0 && ps.perIPBurst == 0 {
+		if rpsOmitted {
+			ps.perIPBurst = defaultSimulatePerIPBst
+		} else {
+			b := int(math.Ceil(ps.perIPRPS))
+			if b < 1 {
+				b = 1
+			}
+			if b > maxRateLimitBurst {
+				b = maxRateLimitBurst
+			}
+			ps.perIPBurst = b
+		}
+	}
+
+	if c.PerIPMax == nil {
+		ps.perIPMax = defaultSimulatePerIPMax
+	} else {
+		if *c.PerIPMax < 0 || *c.PerIPMax > maxPerContractMax {
+			return ps, fmt.Errorf("%s.per_ip_max %d is outside 0..%d", prefix, *c.PerIPMax, maxPerContractMax)
+		}
+		ps.perIPMax = *c.PerIPMax
+	}
+
+	if c.GlobalMax < 0 || c.GlobalMax > maxSimulateGlobalMax {
+		return ps, fmt.Errorf("%s.global_max %d is outside 0..%d", prefix, c.GlobalMax, maxSimulateGlobalMax)
+	}
+	ps.globalMax = c.GlobalMax
+	return ps, nil
+}
+
+func parseCacheConfig(c CacheConfig) (parsedCache, error) {
+	pc := parsedCache{
+		enabled: true,
+	}
+	if c.Enabled != nil {
+		pc.enabled = *c.Enabled
+	}
+	pc.maxBytes = c.MaxBytes
+	if pc.maxBytes == 0 {
+		pc.maxBytes = defaultCacheMaxBytes
+	}
+	if pc.maxBytes < 1 || pc.maxBytes > maxCacheMaxBytes {
+		return pc, fmt.Errorf("cache.max_bytes %d is outside 1..%d", pc.maxBytes, maxCacheMaxBytes)
+	}
+	pc.maxEntryBytes = c.MaxEntryBytes
+	if pc.maxEntryBytes == 0 {
+		pc.maxEntryBytes = defaultCacheMaxEntryBytes
+		if pc.maxEntryBytes > pc.maxBytes {
+			pc.maxEntryBytes = pc.maxBytes
+		}
+	}
+	if pc.maxEntryBytes < 1 || pc.maxEntryBytes > maxCacheMaxEntryBytes || pc.maxEntryBytes > pc.maxBytes {
+		return pc, fmt.Errorf("cache.max_entry_bytes %d is outside 1..%d", pc.maxEntryBytes, min(maxCacheMaxEntryBytes, pc.maxBytes))
+	}
+	var err error
+	if pc.shortTTL, err = msField("cache.short_ttl_ms", c.ShortTTLMS, defaultCacheShortTTLMS); err != nil {
+		return pc, err
+	}
+	if pc.mediumTTL, err = msField("cache.medium_ttl_ms", c.MediumTTLMS, defaultCacheMediumTTLMS); err != nil {
+		return pc, err
+	}
+	immMS := c.ImmutableTTLMS
+	if immMS == 0 {
+		immMS = defaultCacheImmutableMS
+	}
+	if immMS < 1 || immMS > maxCacheImmutableMS {
+		return pc, fmt.Errorf("cache.immutable_ttl_ms %d is outside 1..%d", immMS, maxCacheImmutableMS)
+	}
+	pc.immutableTTL = time.Duration(immMS) * time.Millisecond
+	return pc, nil
 }
 
 func parseUARateLimits(rules []UARateLimitRule) ([]parsedUARule, error) {
@@ -667,6 +854,16 @@ func ParseConfig(data []byte) (*settings, error) {
 		return nil, err
 	}
 
+	s.simulate, err = parseSimulateConfig("simulate", c.Simulate, s.backendTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	s.cache, err = parseCacheConfig(c.Cache)
+	if err != nil {
+		return nil, err
+	}
+
 	s.uaRules, err = parseUARateLimits(c.UARateLimits)
 	if err != nil {
 		return nil, err
@@ -711,6 +908,7 @@ func ParseConfig(data []byte) (*settings, error) {
 			lcdBackends: s.lcdBackends,
 			compute:     s.compute,
 			abci:        s.abci,
+			simulate:    s.simulate,
 		}
 	}
 
@@ -765,6 +963,13 @@ func ParseConfig(data []byte) (*settings, error) {
 				return nil, err
 			}
 		}
+		sim := s.simulate
+		if pc.Simulate != nil {
+			sim, err = parseSimulateConfig(fmt.Sprintf("pools.%s.simulate", name), *pc.Simulate, comp.backendTimeout)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if pc.WSMax < 0 || pc.WSMax > s.wsMax {
 			return nil, fmt.Errorf("pools.%s.ws_max %d is outside 0..%d", name, pc.WSMax, s.wsMax)
 		}
@@ -780,6 +985,7 @@ func ParseConfig(data []byte) (*settings, error) {
 			lcdBackends: lcdB,
 			compute:     comp,
 			abci:        abci,
+			simulate:    sim,
 			wsMax:       pc.WSMax,
 			wsPerIP:     pc.WSPerIP,
 		}

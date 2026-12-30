@@ -136,7 +136,7 @@ func TestRPCV1PrefixNormalization(t *testing.T) {
 	if !isRPCABCIPath(rABCI) {
 		t.Fatal("isRPCABCIPath(/v1/abci_query) = false, want true")
 	}
-	if isABCI, _, _, _ := inspectRPCABCI(rABCI, nil, nil); !isABCI {
+	if isABCI, _, _, _, _ := inspectRPCABCI(rABCI, nil, nil); !isABCI {
 		t.Fatal("inspectRPCABCI(/v1/abci_query) = false, want true")
 	}
 

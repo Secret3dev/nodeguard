@@ -22,7 +22,6 @@ const (
 	defaultContractIdleTTL                = 5 * time.Minute
 	syntheticComputeCodesBucket           = "__compute_codes__"
 	syntheticComputeContractsByCodeBucket = "__compute_contracts_by_code__"
-	syntheticTxSimulateBucket             = "__tx_simulate__"
 	syntheticUnaddressedComputeBucket     = "__compute_unaddressed__"
 	syntheticUnknownContractBucket        = "__compute_unknown__"
 	bech32Charset                         = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -133,21 +132,16 @@ func isRawABCISimulatePath(raw string) bool {
 	return false
 }
 
-// isABCIComputePath reports whether an abci_query path targets a compute,
-// CosmWasm, or transaction simulation handler.
+// isABCIComputePath reports whether an abci_query path targets a compute or
+// CosmWasm handler (transaction simulation is gated separately by SimulateGate).
 func isABCIComputePath(p string) bool {
-	if isRawABCISimulatePath(p) {
-		return true
-	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(p))))
 	return strings.HasPrefix(clean, secretComputeDotPrefix) ||
 		strings.HasPrefix(clean, "/compute.") ||
 		clean == "/compute" || strings.HasPrefix(clean, computePrefix) ||
 		clean == "/secret/compute" || strings.HasPrefix(clean, secretComputePrefix) ||
 		strings.HasPrefix(clean, cosmwasmWasmDotPrefix) ||
-		clean == "/cosmwasm/wasm" || strings.HasPrefix(clean, cosmwasmWasmPrefix) ||
-		clean == abciSimulatePath || strings.HasPrefix(clean, abciSimulatePrefix) ||
-		clean == grpcWebTxSimulatePath
+		clean == "/cosmwasm/wasm" || strings.HasPrefix(clean, cosmwasmWasmPrefix)
 }
 
 // extractContractFromProtobuf decodes a protobuf compute query payload and
@@ -236,18 +230,10 @@ func decodeABCIData(raw string, preferHex bool) ([]byte, bool) {
 }
 
 // computeSyntheticBucket returns a fixed-cardinality bucket key for compute
-// listing endpoints and transaction simulation paths that do not address a
-// single contract, so they remain bounded under ComputeGate without unbounded
-// LRU key cardinality.
+// listing endpoints that do not address a single contract, so they remain
+// bounded under ComputeGate without unbounded LRU key cardinality.
 func computeSyntheticBucket(rawPath string) string {
-	if isRawABCISimulatePath(rawPath) {
-		return syntheticTxSimulateBucket
-	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(rawPath))))
-	if clean == lcdTxSimulatePath || clean == grpcWebTxSimulatePath ||
-		clean == abciSimulatePath || strings.HasPrefix(clean, abciSimulatePrefix) {
-		return syntheticTxSimulateBucket
-	}
 	if strings.HasPrefix(clean, secretComputeDotPrefix) ||
 		strings.HasPrefix(clean, "/compute.") ||
 		strings.HasPrefix(clean, cosmwasmWasmDotPrefix) {
