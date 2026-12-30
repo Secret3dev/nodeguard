@@ -629,3 +629,196 @@ func TestSimulateAndCacheConfigValidation(t *testing.T) {
 		t.Fatal("expected error for cache.max_entry_bytes > cache.max_bytes")
 	}
 }
+
+// ---- Blind C8 regressions: headers, CORS, singleflight safety, reload gen, trailing colon ----
+
+func TestMicroCacheHeaderPoisoningCORSAndUncacheableIsolation(t *testing.T) {
+	var hits atomic.Int64
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+
+	lcdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"syncing":false}`))
+			return
+		}
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+		}
+		if h := r.Header.Get("Grpc-Metadata-X-Cosmos-Block-Height"); h != "" {
+			_, _ = fmt.Fprintf(w, `{"height":%q,"hit":%d}`, h, n)
+			return
+		}
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte(`{"pa`))
+			return
+		}
+		if r.URL.Path == "/cosmos/bank/v1beta1/supply" && r.URL.Query().Get("pagination.limit") == "7" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		_, _ = fmt.Fprintf(w, `{"height":"latest","origin":%q,"hit":%d}`, r.Header.Get("Origin"), n)
+	}))
+	defer lcdSrv.Close()
+
+	cfg := testConfig(t, nil, []string{lcdSrv.URL})
+	_, _, lcdAddr := startGuard(t, cfg)
+
+	// 1. Grpc-Metadata-X-Cosmos-Block-Height MUST bypass cache and never poison clean callers.
+	reqHist, _ := http.NewRequest(http.MethodGet, "http://"+lcdAddr+"/cosmos/bank/v1beta1/supply?pagination.limit=10", nil)
+	reqHist.Header.Set("Grpc-Metadata-X-Cosmos-Block-Height", "5")
+	respHist, err := http.DefaultClient.Do(reqHist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bHist, _ := io.ReadAll(respHist.Body)
+	respHist.Body.Close()
+	if !strings.Contains(string(bHist), `"height":"5"`) {
+		t.Fatalf("historical request did not reach backend: %s", string(bHist))
+	}
+
+	cClean, _, bClean := httpGet(t, "http://"+lcdAddr+"/cosmos/bank/v1beta1/supply?pagination.limit=10")
+	if cClean != 200 || !strings.Contains(bClean, `"height":"latest"`) {
+		t.Fatalf("cache poisoned by Grpc-Metadata-X-Cosmos-Block-Height: %d %s", cClean, bClean)
+	}
+
+	// 2. CORS Origin isolation: priming without Origin must not strip ACAO from browser Origin,
+	// and Origin A must not leak ACAO to Origin B.
+	reqOrgA, _ := http.NewRequest(http.MethodGet, "http://"+lcdAddr+"/cosmos/staking/v1beta1/validators", nil)
+	reqOrgA.Header.Set("Origin", "https://wallet-a.example")
+	rOrgA, err := http.DefaultClient.Do(reqOrgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(rOrgA.Body)
+	rOrgA.Body.Close()
+	if got := rOrgA.Header.Get("Access-Control-Allow-Origin"); got != "https://wallet-a.example" {
+		t.Fatalf("origin A ACAO = %q, want https://wallet-a.example", got)
+	}
+
+	reqOrgB, _ := http.NewRequest(http.MethodGet, "http://"+lcdAddr+"/cosmos/staking/v1beta1/validators", nil)
+	reqOrgB.Header.Set("Origin", "https://wallet-b.example")
+	rOrgB, err := http.DefaultClient.Do(reqOrgB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(rOrgB.Body)
+	rOrgB.Body.Close()
+	if got := rOrgB.Header.Get("Access-Control-Allow-Origin"); got != "https://wallet-b.example" {
+		t.Fatalf("origin B leaked origin A ACAO = %q, want https://wallet-b.example", got)
+	}
+
+	// 3. Range header bypasses cache and never contaminates normal callers.
+	reqRange, _ := http.NewRequest(http.MethodGet, "http://"+lcdAddr+"/cosmos/bank/v1beta1/supply?pagination.limit=11", nil)
+	reqRange.Header.Set("Range", "bytes=0-3")
+	rRange, err := http.DefaultClient.Do(reqRange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(rRange.Body)
+	rRange.Body.Close()
+	if rRange.StatusCode != http.StatusPartialContent {
+		t.Fatalf("range request status = %d, want 206", rRange.StatusCode)
+	}
+	cNorm, _, bNorm := httpGet(t, "http://"+lcdAddr+"/cosmos/bank/v1beta1/supply?pagination.limit=11")
+	if cNorm != 200 || !strings.Contains(bNorm, `"height":"latest"`) {
+		t.Fatalf("normal request contaminated by Range: %d %s", cNorm, bNorm)
+	}
+
+	// 4. All waiters disconnecting cancels the detached cache flight immediately.
+	ctxC, cancelC := context.WithCancel(t.Context())
+	reqC, _ := http.NewRequestWithContext(ctxC, http.MethodGet, "http://"+lcdAddr+"/cosmos/bank/v1beta1/supply?pagination.limit=7", nil)
+	doneC := make(chan struct{})
+	go func() {
+		defer close(doneC)
+		resp, err := http.DefaultClient.Do(reqC)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-entered
+	cancelC()
+	<-doneC
+	close(gate)
+}
+
+func TestMicroCacheReloadBackendChangeInvalidatesAndResetsHeight(t *testing.T) {
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"result":{"sync_info":{"catching_up":false,"latest_block_height":"100"}}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tx_response":{"txhash":"ABCD","height":"50","chain":"old"}}`))
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"result":{"sync_info":{"catching_up":false,"latest_block_height":"5"}}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tx_response":{"txhash":"ABCD","height":"3","chain":"new"}}`))
+	}))
+	defer srv2.Close()
+
+	cfg1 := testConfig(t, []string{srv1.URL}, []string{srv1.URL})
+	g, _, lcdAddr := startGuard(t, cfg1)
+
+	c1, _, b1 := httpGet(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/txs/ABCD")
+	if c1 != 200 || !strings.Contains(b1, `"chain":"old"`) {
+		t.Fatalf("initial cached tx: %d %s", c1, b1)
+	}
+	if g.pools[""].latestHeight.Load() != 100 {
+		t.Fatalf("initial latestHeight = %d, want 100", g.pools[""].latestHeight.Load())
+	}
+
+	// Reload pointing default pool at srv2: cache generation bumps and latestHeight resets.
+	cfg2 := testConfig(t, []string{srv2.URL}, []string{srv2.URL})
+	g.Apply(cfg2)
+	if g.pools[""].latestHeight.Load() != 0 {
+		t.Fatalf("latestHeight not reset on backend change: %d", g.pools[""].latestHeight.Load())
+	}
+	g.ProbeAll(t.Context())
+	if g.pools[""].latestHeight.Load() != 5 {
+		t.Fatalf("reprobed latestHeight = %d, want 5", g.pools[""].latestHeight.Load())
+	}
+	c2, _, b2 := httpGet(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/txs/ABCD")
+	if c2 != 200 || !strings.Contains(b2, `"chain":"new"`) {
+		t.Fatalf("stale cached tx served after backend reload: %d %s", c2, b2)
+	}
+}
+
+func TestTrailingColonPaginationBypassRejectedAndV1Beta1GRPCBlocked(t *testing.T) {
+	for _, uri := range []string{
+		"/secret/host/hosts:",
+		"/secret/checkpoint/tips:",
+		"/secret/program/programs:",
+		"/cosmos/bank/v1beta1/supply:",
+		"/secret/host/hosts%3a",
+	} {
+		if why := lcdGET(uri); why != reasonParse {
+			t.Errorf("trailing colon %s: got %q, want %q", uri, why, reasonParse)
+		}
+	}
+
+	const ct = "application/grpc-web+proto"
+	for _, method := range []string{
+		"/secret.checkpoint.v1beta1.Query/Writers",
+		"/secret.host.v1beta1.Query/Hosts",
+		"/secret.program.v1beta1.Query/Programs",
+		"/secret.cron.v1beta1.Query/Schedules",
+	} {
+		if why := CheckLCD(true, http.MethodPost, method, ct, grpcWebFrame(nil)); why != reasonPageLimit {
+			t.Errorf("gRPC-Web %s (omitted page): got %q, want %q", method, why, reasonPageLimit)
+		}
+	}
+}

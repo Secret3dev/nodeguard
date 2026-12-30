@@ -243,12 +243,12 @@ func TestHTTPKeepAliveAndForwardAuthContract(t *testing.T) {
 	defer conn.Close()
 	br := bufio.NewReader(conn)
 
-	send := func(rawReq string) *http.Response {
+	send := func(method, rawReq string) *http.Response {
 		t.Helper()
 		if _, err := io.WriteString(conn, rawReq); err != nil {
 			t.Fatalf("write failed: %v", err)
 		}
-		resp, err := http.ReadResponse(br, nil)
+		resp, err := http.ReadResponse(br, &http.Request{Method: method})
 		if err != nil {
 			t.Fatalf("read response failed: %v", err)
 		}
@@ -257,7 +257,7 @@ func TestHTTPKeepAliveAndForwardAuthContract(t *testing.T) {
 
 	// 1st + 2nd requests on SAME TCP socket -> 200 OK, Content-Length: 0, NOT Connection: close.
 	for i := 1; i <= 2; i++ {
-		resp := send("GET /check?group=public HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
+		resp := send(http.MethodGet, "GET /check?group=public HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK || resp.Close || len(body) != 0 {
@@ -266,7 +266,7 @@ func TestHTTPKeepAliveAndForwardAuthContract(t *testing.T) {
 	}
 
 	// 3rd request on SAME TCP socket -> 429 Too Many Requests with exact body/headers, still keep-alive!
-	resp := send("GET /check?group=public HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
+	resp := send(http.MethodGet, "GET /check?group=public HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusTooManyRequests || resp.Close ||
@@ -275,7 +275,7 @@ func TestHTTPKeepAliveAndForwardAuthContract(t *testing.T) {
 	}
 
 	// 4th request on SAME TCP socket (unknown group) -> 200 OK (allow-all).
-	resp = send("GET /check?group=unknown HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
+	resp = send(http.MethodGet, "GET /check?group=unknown HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || resp.Close {
@@ -283,11 +283,94 @@ func TestHTTPKeepAliveAndForwardAuthContract(t *testing.T) {
 	}
 
 	// 5th request on SAME TCP socket (non-/check path) -> 404.
-	resp = send("GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n")
+	resp = send(http.MethodGet, "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n")
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("req #5 /other: status=%d, want 404", resp.StatusCode)
+	}
+
+	// 6th request: HEAD /check on limited group returns 429 with Content-Length and empty body.
+	resp = send(http.MethodHead, "HEAD /check?group=public HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests || len(body) != 0 {
+		t.Fatalf("req #6 HEAD /check: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	// 7th request: URL-encoded group name works identically.
+	resp = send(http.MethodGet, "GET /check?group=pub%6Cic HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("req #7 encoded group: status=%d, want 429", resp.StatusCode)
+	}
+}
+
+func TestSlowRefillPeriodDoesNotResetAt300s(t *testing.T) {
+	dir := t.TempDir()
+	// 10 requests per 60m (3600s), burst 10 -> full refill takes 3600s (> default 300s TTL).
+	lp := writeLimitsFile(t, dir, `{"slow": {"average": 10, "burst": 10, "period": "60m"}}`)
+	now := time.Unix(10000, 0)
+	b, err := NewBuckets(BucketsOptions{
+		LimitsPath:    lp,
+		MaxEntries:    100,
+		EntryTTL:      300 * time.Second,
+		SweepInterval: 30 * time.Second,
+		Shards:        1,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if !b.Allow("slow", "198.51.100.5") {
+			t.Fatalf("burst req %d denied", i)
+		}
+	}
+	if b.Allow("slow", "198.51.100.5") {
+		t.Fatal("11th req must be denied")
+	}
+	// Advance 301s (> default 300s TTL, but < 360s needed for 1 token): bucket must NOT reset to 10!
+	now = now.Add(301 * time.Second)
+	if b.Allow("slow", "198.51.100.5") {
+		t.Fatal("slow-refill bucket reset early after 301s")
+	}
+	// After 360s total (1 token refilled), 1 request is allowed and the next is denied.
+	now = now.Add(60 * time.Second)
+	if !b.Allow("slow", "198.51.100.5") {
+		t.Fatal("expected 1 refilled token after 361s")
+	}
+	if b.Allow("slow", "198.51.100.5") {
+		t.Fatal("expected denial after spending single refilled token")
+	}
+}
+
+func TestExtractClientIPPortAndInvalidFallback(t *testing.T) {
+	reqPort := httptest.NewRequest(http.MethodGet, "/check?group=default", nil)
+	reqPort.RemoteAddr = "127.0.0.1:45678"
+	reqPort.Header.Add("X-Forwarded-For", "198.51.100.9:54321")
+	if got := extractClientIP(reqPort); got != "198.51.100.9" {
+		t.Fatalf("ip:port xff: got %q, want 198.51.100.9", got)
+	}
+
+	reqBad := httptest.NewRequest(http.MethodGet, "/check?group=default", nil)
+	reqBad.RemoteAddr = "127.0.0.1:45678"
+	reqBad.Header.Add("X-Forwarded-For", "not-an-ip-garbage-value")
+	if got := extractClientIP(reqBad); got != "127.0.0.1" {
+		t.Fatalf("invalid xff fallback: got %q, want 127.0.0.1", got)
+	}
+}
+
+func TestRequireFileAndDirectoryRejection(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "does-not-exist.json")
+	if _, err := NewBuckets(BucketsOptions{LimitsPath: missing, RequireFile: true}); err == nil {
+		t.Fatal("expected error when RequireFile=true and file is missing")
+	}
+	// Passing a directory (non-regular file) must fail cleanly.
+	if _, err := NewBuckets(BucketsOptions{LimitsPath: dir}); err == nil {
+		t.Fatal("expected error when limits path is a directory")
 	}
 }
 

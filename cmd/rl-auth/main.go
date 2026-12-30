@@ -43,8 +43,9 @@ const (
 type limitSpec struct {
 	Average float64
 	Burst   float64
-	Period  float64 // seconds
-	Rate    float64 // Average / Period
+	Period  float64       // seconds
+	Rate    float64       // Average / Period
+	MinTTL  time.Duration // ceil(Burst / Rate) so slow-refill buckets do not reset early
 }
 
 type limitTable map[string]limitSpec
@@ -180,20 +181,34 @@ func validateLimitsBytes(raw []byte) (limitTable, error) {
 		if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
 			return nil, fmt.Errorf("group %q: computed rate must be positive and finite", group)
 		}
+		refillSecs := math.Ceil(burst / rate)
+		var minTTL time.Duration
+		if !math.IsNaN(refillSecs) && !math.IsInf(refillSecs, 0) && refillSecs > 0 {
+			const maxTTLSecs = float64(365 * 24 * 3600)
+			if refillSecs > maxTTLSecs {
+				refillSecs = maxTTLSecs
+			}
+			minTTL = time.Duration(refillSecs) * time.Second
+		}
 		validated[group] = limitSpec{
 			Average: avg,
 			Burst:   burst,
 			Period:  period,
 			Rate:    rate,
+			MinTTL:  minTTL,
 		}
 	}
 	return validated, nil
 }
 
-// normalizeIP normalizes a client IP string, unwrapping IPv4-mapped IPv6
-// addresses to IPv4 and collapsing IPv6 hosts to their /64 network prefix.
+// normalizeIP normalizes a client IP string, stripping optional port suffixes,
+// unwrapping IPv4-mapped IPv6 addresses to IPv4, and collapsing IPv6 hosts to
+// their /64 network prefix. Unparseable inputs are capped to 64 bytes.
 func normalizeIP(raw string) string {
 	text := strings.TrimSpace(raw)
+	if host, _, err := net.SplitHostPort(text); err == nil && host != "" {
+		text = host
+	}
 	if strings.HasPrefix(text, "[") {
 		if end := strings.IndexByte(text, ']'); end > 1 {
 			text = text[1:end]
@@ -204,6 +219,9 @@ func normalizeIP(raw string) string {
 	}
 	addr, err := netip.ParseAddr(text)
 	if err != nil {
+		if len(text) > 64 {
+			return text[:64]
+		}
 		return text
 	}
 	if addr.Is4In6() {
@@ -221,11 +239,12 @@ type bucketKey struct {
 }
 
 type bucketNode struct {
-	key    bucketKey
-	tokens float64
-	ts     time.Time
-	prev   *bucketNode
-	next   *bucketNode
+	key       bucketKey
+	tokens    float64
+	ts        time.Time
+	expiresAt time.Time
+	prev      *bucketNode
+	next      *bucketNode
 }
 
 type bucketShard struct {
@@ -296,17 +315,26 @@ func (s *bucketShard) popTailLocked() {
 }
 
 func (s *bucketShard) sweepLocked(now time.Time) {
-	cutoff := now.Add(-s.entryTTL)
-	for s.tail != nil {
-		if s.tail.ts.After(cutoff) {
-			break
+	// Scan from LRU tail; skip nodes whose per-group TTL is still active
+	// (bounded scan avoids O(N) stalls when slow-refill entries sit at the tail).
+	checked := 0
+	for n := s.tail; n != nil && checked < 64; {
+		prev := n.prev
+		checked++
+		if !n.expiresAt.After(now) {
+			s.unlinkLocked(n)
+			delete(s.entries, n.key)
 		}
-		s.popTailLocked()
+		n = prev
 	}
 	s.lastSweep = now
 }
 
 func (s *bucketShard) allow(key bucketKey, spec limitSpec, now time.Time) bool {
+	effTTL := s.entryTTL
+	if spec.MinTTL > effTTL {
+		effTTL = spec.MinTTL
+	}
 	s.mu.Lock()
 	if now.Sub(s.lastSweep) >= s.sweepInt {
 		s.sweepLocked(now)
@@ -316,7 +344,7 @@ func (s *bucketShard) allow(key bucketKey, spec limitSpec, now time.Time) bool {
 	var ts time.Time
 	if n != nil {
 		tokens, ts = n.tokens, n.ts
-		if now.Sub(ts) > s.entryTTL {
+		if now.Sub(ts) > effTTL {
 			tokens, ts = spec.Burst, now
 		}
 		s.moveToFrontLocked(n)
@@ -341,11 +369,13 @@ func (s *bucketShard) allow(key bucketKey, spec limitSpec, now time.Time) bool {
 	if tokens < 1.0 {
 		n.tokens = tokens
 		n.ts = now
+		n.expiresAt = now.Add(effTTL)
 		s.mu.Unlock()
 		return false
 	}
 	n.tokens = tokens - 1.0
 	n.ts = now
+	n.expiresAt = now.Add(effTTL)
 	s.mu.Unlock()
 	return true
 }
@@ -395,6 +425,7 @@ type Buckets struct {
 
 type BucketsOptions struct {
 	LimitsPath    string
+	RequireFile   bool
 	MaxEntries    int
 	EntryTTL      time.Duration
 	SweepInterval time.Duration
@@ -459,13 +490,13 @@ func NewBuckets(opts BucketsOptions) (*Buckets, error) {
 		b.shards[i] = newBucketShard(capI, opts.EntryTTL, opts.SweepInterval, now)
 	}
 
-	if err := b.reloadInternal(true); err != nil {
+	if err := b.reloadInternal(true, opts.RequireFile); err != nil {
 		return nil, err
 	}
 	return b, nil
 }
 
-func (b *Buckets) reloadInternal(initial bool) error {
+func (b *Buckets) reloadInternal(initial, requireFile bool) error {
 	if b.limitsPath == "" {
 		return nil
 	}
@@ -475,6 +506,12 @@ func (b *Buckets) reloadInternal(initial bool) error {
 	fi, err := os.Stat(b.limitsPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if requireFile {
+				return err
+			}
+			if initial {
+				b.warnf("rl-auth: warning: limits file %s not found; starting with empty limits", b.limitsPath)
+			}
 			if cur := b.limits.Load(); cur == nil || len(*cur) == 0 {
 				b.hasLoadedSig = false
 			}
@@ -496,6 +533,17 @@ func (b *Buckets) reloadInternal(initial bool) error {
 		return nil
 	}
 
+	if !fi.Mode().IsRegular() {
+		err := fmt.Errorf("limits path is not a regular file (mode %s)", fi.Mode())
+		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, err)
+		if initial {
+			return err
+		}
+		b.hasFailedSig = true
+		b.lastFailedSig = sig
+		return nil
+	}
+
 	if fi.Size() > maxLimitsFileBytes {
 		err := fmt.Errorf("limits file exceeds %d bytes", maxLimitsFileBytes)
 		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, err)
@@ -507,12 +555,31 @@ func (b *Buckets) reloadInternal(initial bool) error {
 		return nil
 	}
 
-	raw, err := os.ReadFile(b.limitsPath)
+	f, err := os.Open(b.limitsPath)
 	if err != nil {
 		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, err)
 		if initial {
 			return err
 		}
+		return nil
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxLimitsFileBytes+1))
+	_ = f.Close()
+	if readErr != nil {
+		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, readErr)
+		if initial {
+			return readErr
+		}
+		return nil
+	}
+	if int64(len(raw)) > maxLimitsFileBytes {
+		err := fmt.Errorf("limits file exceeds %d bytes", maxLimitsFileBytes)
+		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, err)
+		if initial {
+			return err
+		}
+		b.hasFailedSig = true
+		b.lastFailedSig = sig
 		return nil
 	}
 
@@ -536,7 +603,7 @@ func (b *Buckets) reloadInternal(initial bool) error {
 
 // Reload re-checks the limits file and atomically swaps valid updates.
 func (b *Buckets) Reload() {
-	_ = b.reloadInternal(false)
+	_ = b.reloadInternal(false, false)
 }
 
 // Allow checks whether (group, ip) has token capacity. Hot path performs zero
@@ -575,6 +642,28 @@ func (b *Buckets) LimitsSnapshot() limitTable {
 	return out
 }
 
+func parseForwardedIP(raw string) (string, bool) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return "", false
+	}
+	if host, _, err := net.SplitHostPort(text); err == nil && host != "" {
+		text = host
+	}
+	if strings.HasPrefix(text, "[") {
+		if end := strings.IndexByte(text, ']'); end > 1 {
+			text = text[1:end]
+		}
+	}
+	if pct := strings.IndexByte(text, '%'); pct >= 0 {
+		text = text[:pct]
+	}
+	if _, err := netip.ParseAddr(text); err != nil {
+		return "", false
+	}
+	return text, true
+}
+
 func extractClientIP(r *http.Request) string {
 	xffs := r.Header.Values("X-Forwarded-For")
 	if len(xffs) > 0 {
@@ -582,7 +671,7 @@ func extractClientIP(r *http.Request) string {
 		if idx := strings.LastIndexByte(last, ','); idx >= 0 {
 			last = last[idx+1:]
 		}
-		if ip := strings.TrimSpace(last); ip != "" {
+		if ip, ok := parseForwardedIP(last); ok {
 			return ip
 		}
 	}
@@ -708,6 +797,7 @@ func main() {
 
 	buckets, err := NewBuckets(BucketsOptions{
 		LimitsPath:    *limitsPath,
+		RequireFile:   *check,
 		MaxEntries:    *maxEntries,
 		EntryTTL:      *entryTTL,
 		SweepInterval: *sweepInterval,
@@ -762,7 +852,9 @@ func main() {
 	}
 
 	srv := NewServer(NewHandler(buckets))
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -773,4 +865,5 @@ func main() {
 		fmt.Fprintf(os.Stderr, "rl-auth: serve: %v\n", err)
 		os.Exit(1)
 	}
+	<-shutdownDone
 }

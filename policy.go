@@ -2121,18 +2121,27 @@ var unboundedPaginatedGRPCPageField = map[string]uint64{
 	"/secret.checkpoint.v1.query/checkpointtips":                  1,
 	"/secret.checkpoint.v1.query/freshheads":                      1,
 	"/secret.checkpoint.v1.query/writers":                         1,
+	"/secret.checkpoint.v1beta1.query/checkpointtips":             1,
+	"/secret.checkpoint.v1beta1.query/freshheads":                 1,
+	"/secret.checkpoint.v1beta1.query/writers":                    1,
 	"/secret.host.query/hosts":                                    1,
 	"/secret.host.query/seats":                                    1,
 	"/secret.host.query/placements":                               1,
 	"/secret.host.v1.query/hosts":                                 1,
 	"/secret.host.v1.query/seats":                                 1,
 	"/secret.host.v1.query/placements":                            1,
+	"/secret.host.v1beta1.query/hosts":                            1,
+	"/secret.host.v1beta1.query/seats":                            1,
+	"/secret.host.v1beta1.query/placements":                       1,
 	"/secret.program.query/programs":                              1,
 	"/secret.program.query/osimageproposals":                      1,
 	"/secret.program.v1.query/programs":                           1,
 	"/secret.program.v1.query/osimageproposals":                   1,
+	"/secret.program.v1beta1.query/programs":                      1,
+	"/secret.program.v1beta1.query/osimageproposals":              1,
 	"/secret.cron.query/schedules":                                1,
 	"/secret.cron.v1.query/schedules":                             1,
+	"/secret.cron.v1beta1.query/schedules":                        1,
 }
 
 func isGRPCQueryPath(rawPath string) (string, bool) {
@@ -2827,6 +2836,11 @@ func CheckLCD(withBody bool, method, uri, contentType string, body []byte) Reaso
 	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	isGRPCWeb := isGRPCWebContentType(contentType)
+	// Reject trailing ':' on REST paths (grpc-gateway strips trailing empty
+	// custom-verb suffixes such as "/secret/host/hosts:").
+	if !isGRPCWeb && strings.HasSuffix(clean, ":") {
+		return reasonParse
+	}
 	writes := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
 	if writes {
 		if isFormContentType(contentType) || clean == lcdABCIQueryPath {

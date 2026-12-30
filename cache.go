@@ -2,12 +2,15 @@ package main
 
 // Bounded LRU micro-cache with singleflight stampede protection for read-only
 // RPC and LCD routes. Never caches non-200 responses, JSON-RPC error payloads,
-// POST broadcasts, /simulate, or account-specific balances/nonces.
+// POST broadcasts, /simulate, account-specific balances/nonces, or requests
+// carrying height-override/metadata/conditional/range/auth headers.
 
 import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path"
@@ -18,7 +21,14 @@ import (
 	"time"
 )
 
-const cacheEntryOverheadBytes = 192
+const (
+	cacheEntryOverheadBytes   = 192
+	maxConcurrentCacheFlights = 256
+	maxPerIPCacheFlights      = 16
+	maxCacheOriginLen         = 128
+)
+
+var errCacheBypass = errors.New("cache bypass")
 
 type cachedResponse struct {
 	statusCode int
@@ -35,9 +45,13 @@ type cacheEntry struct {
 }
 
 type cacheFlight struct {
-	done chan struct{}
-	resp *cachedResponse
-	err  error
+	done      chan struct{}
+	cancel    context.CancelFunc
+	waiters   int
+	leaderIP  string
+	resp      *cachedResponse
+	cacheable bool
+	err       error
 }
 
 // CacheSnapshot is the telemetry view of the micro-cache on /_health.
@@ -54,13 +68,14 @@ type CacheSnapshot struct {
 }
 
 type microCache struct {
-	mu        sync.Mutex
-	cfg       parsedCache
-	entries   map[string]*cacheEntry
-	lru       *list.List
-	bytesUsed int64
-	inflight  map[string]*cacheFlight
-	now       func() time.Time
+	mu            sync.Mutex
+	cfg           parsedCache
+	entries       map[string]*cacheEntry
+	lru           *list.List
+	bytesUsed     int64
+	inflight      map[string]*cacheFlight
+	inflightPerIP map[string]int
+	now           func() time.Time
 
 	hits      atomic.Uint64
 	misses    atomic.Uint64
@@ -71,11 +86,12 @@ type microCache struct {
 
 func newMicroCache(cfg parsedCache) *microCache {
 	return &microCache{
-		cfg:      cfg,
-		entries:  make(map[string]*cacheEntry),
-		lru:      list.New(),
-		inflight: make(map[string]*cacheFlight),
-		now:      time.Now,
+		cfg:           cfg,
+		entries:       make(map[string]*cacheEntry),
+		lru:           list.New(),
+		inflight:      make(map[string]*cacheFlight),
+		inflightPerIP: make(map[string]int),
+		now:           time.Now,
 	}
 }
 
@@ -200,50 +216,110 @@ func (mc *microCache) putLocked(key string, resp *cachedResponse, ttl time.Durat
 	mc.stores.Add(1)
 }
 
+func (mc *microCache) decInflightIPLocked(ip string) {
+	if ip == "" {
+		return
+	}
+	if cur := mc.inflightPerIP[ip] - 1; cur <= 0 {
+		delete(mc.inflightPerIP, ip)
+	} else {
+		mc.inflightPerIP[ip] = cur
+	}
+}
+
+func (mc *microCache) leaveFlight(fl *cacheFlight) {
+	mc.mu.Lock()
+	fl.waiters--
+	if fl.waiters <= 0 && fl.cancel != nil {
+		fl.cancel()
+	}
+	mc.mu.Unlock()
+}
+
 // do returns a cached response if fresh, coalesces concurrent cache misses via
-// singleflight, and runs fetch in a cancel-detached goroutine so one client
-// disconnecting does not abort coalesced peers.
-func (mc *microCache) do(ctx context.Context, key string, ttl time.Duration, fetch func(fetchCtx context.Context) (*cachedResponse, bool, error)) (*cachedResponse, bool, error) {
+// singleflight, cancels the upstream fetch as soon as all waiters disconnect,
+// caps concurrent detached flights globally and per IP, and avoids sharing
+// uncacheable or error responses with coalesced followers (returning
+// errCacheBypass so followers fall back to an independent request).
+func (mc *microCache) do(ctx context.Context, clientIP, key string, ttl time.Duration, fetch func(fetchCtx context.Context) (*cachedResponse, bool, error)) (resp *cachedResponse, hit bool, err error) {
 	mc.mu.Lock()
 	now := mc.now()
-	if resp, ok := mc.getLocked(key, now); ok {
+	if cached, ok := mc.getLocked(key, now); ok {
 		mc.mu.Unlock()
 		mc.hits.Add(1)
-		return resp, true, nil
+		return cached, true, nil
 	}
 	if fl, ok := mc.inflight[key]; ok {
+		fl.waiters++
 		mc.mu.Unlock()
 		mc.coalesced.Add(1)
 		select {
 		case <-fl.done:
-			return fl.resp, false, fl.err
+			mc.leaveFlight(fl)
+			if fl.err != nil || !fl.cacheable || fl.resp == nil {
+				return nil, false, errCacheBypass
+			}
+			return fl.resp, false, nil
 		case <-ctx.Done():
+			mc.leaveFlight(fl)
 			return nil, false, ctx.Err()
 		}
 	}
-	fl := &cacheFlight{done: make(chan struct{})}
+	if len(mc.inflight) >= maxConcurrentCacheFlights || (clientIP != "" && mc.inflightPerIP[clientIP] >= maxPerIPCacheFlights) {
+		mc.mu.Unlock()
+		return nil, false, errCacheBypass
+	}
+
+	fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	fl := &cacheFlight{
+		done:     make(chan struct{}),
+		cancel:   cancel,
+		waiters:  1,
+		leaderIP: clientIP,
+	}
 	mc.inflight[key] = fl
+	if clientIP != "" {
+		mc.inflightPerIP[clientIP]++
+	}
 	mc.mu.Unlock()
 	mc.misses.Add(1)
 
-	fetchCtx := context.WithoutCancel(ctx)
 	go func() {
-		resp, cacheable, err := fetch(fetchCtx)
-		mc.mu.Lock()
-		if err == nil && cacheable && resp != nil {
-			mc.putLocked(key, resp, ttl, mc.now())
-		}
-		fl.resp = resp
-		fl.err = err
-		delete(mc.inflight, key)
-		mc.mu.Unlock()
-		close(fl.done)
+		var (
+			fResp      *cachedResponse
+			fCacheable bool
+			fErr       error
+		)
+		defer func() {
+			if rec := recover(); rec != nil {
+				fResp = nil
+				fCacheable = false
+				fErr = fmt.Errorf("cache fetch panic: %v", rec)
+			}
+			cancel()
+			mc.mu.Lock()
+			if fErr == nil && fCacheable && fResp != nil {
+				mc.putLocked(key, fResp, ttl, mc.now())
+			}
+			fl.resp = fResp
+			fl.cacheable = fCacheable
+			fl.err = fErr
+			if mc.inflight[key] == fl {
+				delete(mc.inflight, key)
+			}
+			mc.decInflightIPLocked(fl.leaderIP)
+			mc.mu.Unlock()
+			close(fl.done)
+		}()
+		fResp, fCacheable, fErr = fetch(fetchCtx)
 	}()
 
 	select {
 	case <-fl.done:
+		mc.leaveFlight(fl)
 		return fl.resp, false, fl.err
 	case <-ctx.Done():
+		mc.leaveFlight(fl)
 		return nil, false, ctx.Err()
 	}
 }
@@ -323,84 +399,172 @@ func parsePositiveHeightParam(raw string) (int64, bool) {
 	return n, true
 }
 
-// classifyCacheable returns the canonical cache key, cleaned path, and TTL if
-// the request is eligible for micro-caching. Only GET requests with empty
-// bodies and no height-override or auth headers are eligible.
-func classifyCacheable(kind, poolName string, r *http.Request, body []byte, latestHeight int64, cfg parsedCache) (key, cleanPath string, ttl time.Duration, ok bool) {
-	if !cfg.enabled || r.Method != http.MethodGet || len(body) > 0 {
-		return "", "", 0, false
+func hasCacheBypassHeaders(h http.Header) bool {
+	for k, vs := range h {
+		lk := strings.ToLower(k)
+		switch lk {
+		case "x-cosmos-block-height",
+			"authorization",
+			"cookie",
+			"range",
+			"if-range",
+			"if-none-match",
+			"if-modified-since",
+			"if-match",
+			"if-unmodified-since":
+			return true
+		case "cache-control":
+			for _, v := range vs {
+				lv := strings.ToLower(v)
+				if strings.Contains(lv, "no-cache") || strings.Contains(lv, "no-store") || strings.Contains(lv, "max-age=0") {
+					return true
+				}
+			}
+		case "pragma":
+			for _, v := range vs {
+				if strings.Contains(strings.ToLower(v), "no-cache") {
+					return true
+				}
+			}
+		default:
+			if strings.HasPrefix(lk, "grpc-metadata-") {
+				return true
+			}
+		}
 	}
-	if strings.TrimSpace(r.Header.Get("X-Cosmos-Block-Height")) != "" ||
-		strings.TrimSpace(r.Header.Get("Authorization")) != "" {
-		return "", "", 0, false
+	return false
+}
+
+// cacheTarget describes a cache-eligible request along with its canonical key,
+// canonical upstream path/query, optional Origin header, and TTL.
+type cacheTarget struct {
+	key        string
+	cleanPath  string
+	canonPath  string
+	canonQuery string
+	origin     string
+	ttl        time.Duration
+}
+
+// classifyCacheable returns a cacheTarget if the request is eligible for
+// micro-caching. Only canonical GET requests with empty bodies and no
+// height-override, Grpc-Metadata-*, auth, cookie, conditional, or range
+// headers are eligible. Keys include pool name, pool backend generation, and
+// normalized Origin so responses never leak across pools, reloads, or origins.
+func classifyCacheable(kind, poolName string, poolGen uint64, r *http.Request, body []byte, latestHeight int64, cfg parsedCache) (cacheTarget, bool) {
+	if !cfg.enabled || r.Method != http.MethodGet || len(body) > 0 {
+		return cacheTarget{}, false
+	}
+	if hasCacheBypassHeaders(r.Header) {
+		return cacheTarget{}, false
+	}
+
+	var origin string
+	if origins := r.Header.Values("Origin"); len(origins) > 0 {
+		if len(origins) > 1 {
+			return cacheTarget{}, false
+		}
+		origin = strings.TrimSpace(origins[0])
+		if len(origin) > maxCacheOriginLen || strings.ContainsAny(origin, "\r\n\x00") {
+			return cacheTarget{}, false
+		}
 	}
 
 	rawPath := r.URL.Path
 	if r.URL.RawPath != "" {
 		rawPath = r.URL.RawPath
 	}
+	var cleanPath string
 	if kind == "rpc" {
 		cleanPath = cleanRPCPath(rawPath)
 	} else {
 		cleanPath = strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	}
+	// Require canonical request path so non-canonical variants (e.g. /STATUS)
+	// cannot collide with canonical keys or forward non-canonical paths upstream.
+	if r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path {
+		return cacheTarget{}, false
+	}
+
+	prefix := poolName + "\x00" + strconv.FormatUint(poolGen, 10) + "\x00" + origin + "\x00" + kind + "\x00"
 
 	switch kind {
 	case "rpc":
+		if r.URL.Path != cleanPath {
+			return cacheTarget{}, false
+		}
 		switch cleanPath {
 		case "/status", "/abci_info":
 			if r.URL.RawQuery != "" {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
-			return poolName + "\x00rpc\x00" + cleanPath, cleanPath, cfg.shortTTL, true
+			return cacheTarget{
+				key:       prefix + cleanPath,
+				cleanPath: cleanPath,
+				canonPath: cleanPath,
+				origin:    origin,
+				ttl:       cfg.shortTTL,
+			}, true
 
 		case "/block":
 			if r.URL.RawQuery == "" || len(r.URL.RawQuery) > 128 {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
 			vals, err := url.ParseQuery(r.URL.RawQuery)
 			if err != nil || len(vals) != 1 || len(vals["height"]) != 1 {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
 			h, valid := parsePositiveHeightParam(vals["height"][0])
 			if !valid || latestHeight < 3 || h > latestHeight-2 {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
-			return poolName + "\x00rpc\x00/block?height=" + strconv.FormatInt(h, 10), cleanPath, cfg.immutableTTL, true
+			cq := "height=" + strconv.FormatInt(h, 10)
+			return cacheTarget{
+				key:        prefix + "/block?" + cq,
+				cleanPath:  cleanPath,
+				canonPath:  "/block",
+				canonQuery: cq,
+				origin:     origin,
+				ttl:        cfg.immutableTTL,
+			}, true
 
 		case "/tx":
 			if r.URL.RawQuery == "" || len(r.URL.RawQuery) > 256 {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
 			vals, err := url.ParseQuery(r.URL.RawQuery)
 			if err != nil || len(vals["hash"]) != 1 {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
 			for k := range vals {
 				if k != "hash" && k != "prove" {
-					return "", "", 0, false
+					return cacheTarget{}, false
 				}
 			}
 			hashVal := strings.TrimSpace(vals["hash"][0])
 			if len(hashVal) == 0 || len(hashVal) > 140 || strings.ContainsAny(hashVal, " \t\r\n") {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
-			proveVal := ""
+			outVals := url.Values{"hash": {hashVal}}
 			if ps := vals["prove"]; len(ps) > 0 {
 				if len(ps) != 1 {
-					return "", "", 0, false
+					return cacheTarget{}, false
 				}
 				p := strings.ToLower(strings.TrimSpace(ps[0]))
 				if p != "true" && p != "false" {
-					return "", "", 0, false
+					return cacheTarget{}, false
 				}
-				proveVal = p
+				outVals.Set("prove", p)
 			}
-			k := poolName + "\x00rpc\x00/tx?hash=" + strings.ToLower(hashVal)
-			if proveVal != "" {
-				k += "&prove=" + proveVal
-			}
-			return k, cleanPath, cfg.immutableTTL, true
+			cq := outVals.Encode()
+			return cacheTarget{
+				key:        prefix + "/tx?" + cq,
+				cleanPath:  cleanPath,
+				canonPath:  "/tx",
+				canonQuery: cq,
+				origin:     origin,
+				ttl:        cfg.immutableTTL,
+			}, true
 		}
 
 	case "lcd":
@@ -408,22 +572,38 @@ func classifyCacheable(kind, poolName string, r *http.Request, body []byte, late
 		case "/cosmos/base/tendermint/v1beta1/node_info",
 			"/cosmos/base/tendermint/v1beta1/syncing",
 			"/cosmos/base/tendermint/v1beta1/blocks/latest":
-			if r.URL.RawQuery != "" {
-				return "", "", 0, false
+			if r.URL.Path != cleanPath || r.URL.RawQuery != "" {
+				return cacheTarget{}, false
 			}
-			return poolName + "\x00lcd\x00" + cleanPath, cleanPath, cfg.shortTTL, true
+			return cacheTarget{
+				key:       prefix + cleanPath,
+				cleanPath: cleanPath,
+				canonPath: cleanPath,
+				origin:    origin,
+				ttl:       cfg.shortTTL,
+			}, true
 
 		case "/cosmos/staking/v1beta1/validators",
 			"/cosmos/bank/v1beta1/supply":
+			if r.URL.Path != cleanPath {
+				return cacheTarget{}, false
+			}
 			cq, valid := canonicalCacheQuery(r.URL.RawQuery, cacheableListQueryKeys)
 			if !valid {
-				return "", "", 0, false
+				return cacheTarget{}, false
 			}
-			k := poolName + "\x00lcd\x00" + cleanPath
+			k := prefix + cleanPath
 			if cq != "" {
 				k += "?" + cq
 			}
-			return k, cleanPath, cfg.mediumTTL, true
+			return cacheTarget{
+				key:        k,
+				cleanPath:  cleanPath,
+				canonPath:  cleanPath,
+				canonQuery: cq,
+				origin:     origin,
+				ttl:        cfg.mediumTTL,
+			}, true
 
 		case "/secret/legacyunwrap/params",
 			"/secret/legacyunwrap/v1beta1/params",
@@ -432,22 +612,34 @@ func classifyCacheable(kind, poolName string, r *http.Request, body []byte, late
 			"/secret/host/params",
 			"/secret/program/params",
 			"/secret/checkpoint/params":
-			if r.URL.RawQuery != "" {
-				return "", "", 0, false
+			if r.URL.Path != cleanPath || r.URL.RawQuery != "" {
+				return cacheTarget{}, false
 			}
-			return poolName + "\x00lcd\x00" + cleanPath, cleanPath, cfg.mediumTTL, true
+			return cacheTarget{
+				key:       prefix + cleanPath,
+				cleanPath: cleanPath,
+				canonPath: cleanPath,
+				origin:    origin,
+				ttl:       cfg.mediumTTL,
+			}, true
 		}
 
 		const lcdTxPrefix = "/cosmos/tx/v1beta1/txs/"
-		if strings.HasPrefix(cleanPath, lcdTxPrefix) && r.URL.RawQuery == "" {
-			hashPart := cleanPath[len(lcdTxPrefix):]
+		if strings.HasPrefix(r.URL.Path, lcdTxPrefix) && r.URL.RawQuery == "" {
+			hashPart := r.URL.Path[len(lcdTxPrefix):]
 			if !strings.Contains(hashPart, "/") && isValidTxHashSegment(hashPart) {
-				return poolName + "\x00lcd\x00" + lcdTxPrefix + strings.ToLower(hashPart), cleanPath, cfg.immutableTTL, true
+				return cacheTarget{
+					key:       prefix + lcdTxPrefix + hashPart,
+					cleanPath: cleanPath,
+					canonPath: r.URL.Path,
+					origin:    origin,
+					ttl:       cfg.immutableTTL,
+				}, true
 			}
 		}
 	}
 
-	return "", "", 0, false
+	return cacheTarget{}, false
 }
 
 func isRawJSONNullOrEmpty(raw json.RawMessage) bool {
@@ -455,14 +647,40 @@ func isRawJSONNullOrEmpty(raw json.RawMessage) bool {
 	return s == "" || s == "null"
 }
 
+func hasUncacheableResponseHeaders(hdr http.Header) bool {
+	if strings.TrimSpace(hdr.Get("Content-Encoding")) != "" {
+		return true
+	}
+	if len(hdr.Values("Set-Cookie")) > 0 {
+		return true
+	}
+	for _, cc := range hdr.Values("Cache-Control") {
+		lcc := strings.ToLower(cc)
+		if strings.Contains(lcc, "private") || strings.Contains(lcc, "no-store") {
+			return true
+		}
+	}
+	for _, vary := range hdr.Values("Vary") {
+		for _, tok := range strings.Split(vary, ",") {
+			t := strings.ToLower(strings.TrimSpace(tok))
+			if t == "" || t == "accept-encoding" || t == "origin" {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // isCacheableResponse verifies that an upstream response is HTTP 200,
-// uncompressed, within maxEntryBytes, valid JSON, and free of JSON-RPC or
-// REST error payloads.
+// uncompressed, safe to share (no Set-Cookie, Cache-Control private/no-store,
+// or unhandled Vary), within maxEntryBytes, valid JSON, and free of JSON-RPC
+// or REST error payloads.
 func isCacheableResponse(kind, cleanPath string, statusCode int, hdr http.Header, body []byte, maxEntryBytes int64) bool {
 	if statusCode != http.StatusOK || len(body) == 0 || int64(len(body)) > maxEntryBytes {
 		return false
 	}
-	if strings.TrimSpace(hdr.Get("Content-Encoding")) != "" {
+	if hasUncacheableResponseHeaders(hdr) {
 		return false
 	}
 	var env struct {
