@@ -374,6 +374,49 @@ func TestRequireFileAndDirectoryRejection(t *testing.T) {
 	}
 }
 
+func TestSweepMinHeapReclaimsFastWithoutEvictingSlow(t *testing.T) {
+	dir := t.TempDir()
+	lp := writeLimitsFile(t, dir, `{"slow": {"average": 1, "burst": 1, "period": "60m"}, "fast": {"average": 1, "burst": 1, "period": "1s"}}`)
+	now := time.Unix(20000, 0)
+	b, err := NewBuckets(BucketsOptions{
+		LimitsPath:    lp,
+		MaxEntries:    100,
+		EntryTTL:      300 * time.Second,
+		SweepInterval: 30 * time.Second,
+		Shards:        1,
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fill 64 slow entries (at tail) + 36 fast entries (ahead of them).
+	for i := 0; i < 64; i++ {
+		if !b.Allow("slow", fmt.Sprintf("198.51.100.%d", i)) {
+			t.Fatalf("slow %d denied", i)
+		}
+	}
+	for i := 0; i < 36; i++ {
+		if !b.Allow("fast", fmt.Sprintf("203.0.113.%d", i)) {
+			t.Fatalf("fast %d denied", i)
+		}
+	}
+	if b.Len() != 100 {
+		t.Fatalf("len=%d, want 100", b.Len())
+	}
+	// Advance 400s: all 36 fast entries expire while all 64 slow entries stay active.
+	now = now.Add(400 * time.Second)
+	if !b.Allow("fast", "203.0.113.200") {
+		t.Fatal("new fast IP denied")
+	}
+	if b.Len() != 65 {
+		t.Fatalf("expected 64 slow + 1 new fast = 65 entries, got %d", b.Len())
+	}
+	// Exhausted slow IP #0 must STILL be denied (was not evicted).
+	if b.Allow("slow", "198.51.100.0") {
+		t.Fatal("live slow bucket was evicted instead of expired fast buckets")
+	}
+}
+
 func TestConcurrentFloodRaceAndBoundedCapacity(t *testing.T) {
 	dir := t.TempDir()
 	lp := writeLimitsFile(t, dir, `{"public": {"average": 5, "burst": 5, "period": "1s"}}`)

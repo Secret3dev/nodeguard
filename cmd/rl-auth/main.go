@@ -245,6 +245,7 @@ type bucketNode struct {
 	expiresAt time.Time
 	prev      *bucketNode
 	next      *bucketNode
+	heapIdx   int
 }
 
 type bucketShard struct {
@@ -256,6 +257,7 @@ type bucketShard struct {
 	entries    map[bucketKey]*bucketNode
 	head       *bucketNode // MRU
 	tail       *bucketNode // LRU
+	expHeap    []*bucketNode
 }
 
 func newBucketShard(maxEntries int, entryTTL, sweepInt time.Duration, now time.Time) *bucketShard {
@@ -269,6 +271,75 @@ func newBucketShard(maxEntries int, entryTTL, sweepInt time.Duration, now time.T
 		lastSweep:  now,
 		entries:    make(map[bucketKey]*bucketNode),
 	}
+}
+
+func (s *bucketShard) heapSwapLocked(i, j int) {
+	s.expHeap[i], s.expHeap[j] = s.expHeap[j], s.expHeap[i]
+	s.expHeap[i].heapIdx = i
+	s.expHeap[j].heapIdx = j
+}
+
+func (s *bucketShard) heapSiftUpLocked(i int) {
+	for i > 0 {
+		p := (i - 1) / 2
+		if !s.expHeap[i].expiresAt.Before(s.expHeap[p].expiresAt) {
+			break
+		}
+		s.heapSwapLocked(i, p)
+		i = p
+	}
+}
+
+func (s *bucketShard) heapSiftDownLocked(i int) {
+	n := len(s.expHeap)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if r := l + 1; r < n && s.expHeap[r].expiresAt.Before(s.expHeap[l].expiresAt) {
+			smallest = r
+		}
+		if !s.expHeap[smallest].expiresAt.Before(s.expHeap[i].expiresAt) {
+			break
+		}
+		s.heapSwapLocked(i, smallest)
+		i = smallest
+	}
+}
+
+func (s *bucketShard) heapPushLocked(n *bucketNode) {
+	n.heapIdx = len(s.expHeap)
+	s.expHeap = append(s.expHeap, n)
+	s.heapSiftUpLocked(n.heapIdx)
+}
+
+func (s *bucketShard) heapFixLocked(n *bucketNode) {
+	if n.heapIdx < 0 || n.heapIdx >= len(s.expHeap) {
+		return
+	}
+	s.heapSiftUpLocked(n.heapIdx)
+	s.heapSiftDownLocked(n.heapIdx)
+}
+
+func (s *bucketShard) heapRemoveLocked(n *bucketNode) {
+	idx := n.heapIdx
+	if idx < 0 || idx >= len(s.expHeap) {
+		return
+	}
+	last := len(s.expHeap) - 1
+	if idx != last {
+		s.heapSwapLocked(idx, last)
+		s.expHeap[last] = nil
+		s.expHeap = s.expHeap[:last]
+		s.heapSiftUpLocked(idx)
+		s.heapSiftDownLocked(idx)
+	} else {
+		s.expHeap[last] = nil
+		s.expHeap = s.expHeap[:last]
+	}
+	n.heapIdx = -1
 }
 
 func (s *bucketShard) pushFrontLocked(n *bucketNode) {
@@ -305,27 +376,22 @@ func (s *bucketShard) unlinkLocked(n *bucketNode) {
 	n.next = nil
 }
 
+func (s *bucketShard) removeNodeLocked(n *bucketNode) {
+	s.unlinkLocked(n)
+	s.heapRemoveLocked(n)
+	delete(s.entries, n.key)
+}
+
 func (s *bucketShard) popTailLocked() {
 	if s.tail == nil {
 		return
 	}
-	n := s.tail
-	s.unlinkLocked(n)
-	delete(s.entries, n.key)
+	s.removeNodeLocked(s.tail)
 }
 
 func (s *bucketShard) sweepLocked(now time.Time) {
-	// Scan from LRU tail; skip nodes whose per-group TTL is still active
-	// (bounded scan avoids O(N) stalls when slow-refill entries sit at the tail).
-	checked := 0
-	for n := s.tail; n != nil && checked < 64; {
-		prev := n.prev
-		checked++
-		if !n.expiresAt.After(now) {
-			s.unlinkLocked(n)
-			delete(s.entries, n.key)
-		}
-		n = prev
+	for len(s.expHeap) > 0 && !s.expHeap[0].expiresAt.After(now) {
+		s.removeNodeLocked(s.expHeap[0])
 	}
 	s.lastSweep = now
 }
@@ -342,6 +408,7 @@ func (s *bucketShard) allow(key bucketKey, spec limitSpec, now time.Time) bool {
 	n := s.entries[key]
 	var tokens float64
 	var ts time.Time
+	isNew := false
 	if n != nil {
 		tokens, ts = n.tokens, n.ts
 		if now.Sub(ts) > effTTL {
@@ -356,9 +423,10 @@ func (s *bucketShard) allow(key bucketKey, spec limitSpec, now time.Time) bool {
 			}
 		}
 		tokens, ts = spec.Burst, now
-		n = &bucketNode{key: key}
+		n = &bucketNode{key: key, heapIdx: -1}
 		s.entries[key] = n
 		s.pushFrontLocked(n)
+		isNew = true
 	}
 	if elapsed := now.Sub(ts).Seconds(); elapsed > 0 {
 		tokens += elapsed * spec.Rate
@@ -366,18 +434,21 @@ func (s *bucketShard) allow(key bucketKey, spec limitSpec, now time.Time) bool {
 			tokens = spec.Burst
 		}
 	}
-	if tokens < 1.0 {
+	allowed := tokens >= 1.0
+	if allowed {
+		n.tokens = tokens - 1.0
+	} else {
 		n.tokens = tokens
-		n.ts = now
-		n.expiresAt = now.Add(effTTL)
-		s.mu.Unlock()
-		return false
 	}
-	n.tokens = tokens - 1.0
 	n.ts = now
 	n.expiresAt = now.Add(effTTL)
+	if isNew {
+		s.heapPushLocked(n)
+	} else {
+		s.heapFixLocked(n)
+	}
 	s.mu.Unlock()
-	return true
+	return allowed
 }
 
 func (s *bucketShard) len() int {

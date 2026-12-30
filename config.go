@@ -262,6 +262,8 @@ type parsedPool struct {
 	name           string
 	rpcBackends    []*parsedBackend
 	lcdBackends    []*parsedBackend
+	cacheSig       string
+	cacheGen       uint64
 	compute        parsedCompute
 	abci           parsedABCI
 	simulate       parsedSimulate
@@ -906,6 +908,7 @@ func ParseConfig(data []byte) (*settings, error) {
 			name:        "",
 			rpcBackends: s.rpcBackends,
 			lcdBackends: s.lcdBackends,
+			cacheSig:    poolBackendsSignature(s.rpcBackends, s.lcdBackends),
 			compute:     s.compute,
 			abci:        s.abci,
 			simulate:    s.simulate,
@@ -983,6 +986,7 @@ func ParseConfig(data []byte) (*settings, error) {
 			name:        name,
 			rpcBackends: rpcB,
 			lcdBackends: lcdB,
+			cacheSig:    poolBackendsSignature(rpcB, lcdB),
 			compute:     comp,
 			abci:        abci,
 			simulate:    sim,

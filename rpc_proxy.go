@@ -257,9 +257,10 @@ type poolState struct {
 	lcdABCIGate     *ABCIGate
 	simulateGate    *SimulateGate
 	rpcSimulateGate *ABCIGate
-	backendSig      string
-	backendGen      atomic.Uint64
-	latestHeight    atomic.Int64
+
+	heightMu     sync.Mutex
+	heightGen    uint64
+	latestHeight int64
 }
 
 func poolBackendsSignature(rpcB, lcdB []*parsedBackend) string {
@@ -274,35 +275,48 @@ func poolBackendsSignature(rpcB, lcdB []*parsedBackend) string {
 	return strings.Join(parts, "|")
 }
 
-func (ps *poolState) syncBackendGeneration(rpcB, lcdB []*parsedBackend) {
-	sig := poolBackendsSignature(rpcB, lcdB)
-	if ps.backendSig != "" && ps.backendSig != sig {
-		ps.backendGen.Add(1)
-		ps.latestHeight.Store(0)
+func (ps *poolState) getLatestHeight(gen uint64) int64 {
+	if ps == nil {
+		return 0
 	}
-	ps.backendSig = sig
+	ps.heightMu.Lock()
+	var h int64
+	if ps.heightGen == gen {
+		h = ps.latestHeight
+	}
+	ps.heightMu.Unlock()
+	return h
 }
 
-func (ps *poolState) updateLatestHeight(h int64) {
+func (ps *poolState) setHeightGen(gen uint64) {
+	if ps == nil {
+		return
+	}
+	ps.heightMu.Lock()
+	if gen > ps.heightGen {
+		ps.heightGen = gen
+		ps.latestHeight = 0
+	}
+	ps.heightMu.Unlock()
+}
+
+func (ps *poolState) updateLatestHeight(gen uint64, h int64) {
 	if ps == nil || h <= 0 {
 		return
 	}
-	for {
-		cur := ps.latestHeight.Load()
-		if h <= cur {
-			return
-		}
-		if ps.latestHeight.CompareAndSwap(cur, h) {
-			return
-		}
+	ps.heightMu.Lock()
+	if gen == ps.heightGen && h > ps.latestHeight {
+		ps.latestHeight = h
 	}
+	ps.heightMu.Unlock()
 }
 
 // Guard is the top-level handler that manages both RPC and LCD listeners.
 type Guard struct {
-	cfg     atomic.Pointer[settings]
-	cfgGen  atomic.Uint64
-	applyMu sync.Mutex
+	cfg         atomic.Pointer[settings]
+	cfgGen      atomic.Uint64
+	nextPoolGen atomic.Uint64
+	applyMu     sync.Mutex
 	logf    func(string, ...any)
 
 	rpcHealthMu sync.Mutex
@@ -410,6 +424,7 @@ func NewGuard(cfg *settings, logf func(string, ...any)) *Guard {
 		},
 	}
 	g.ua = newUALimiter(cfg.uaRules)
+	g.assignPoolCacheGens(nil, cfg)
 	g.cfg.Store(cfg)
 
 	defState := &poolState{
@@ -429,6 +444,34 @@ func NewGuard(cfg *settings, logf func(string, ...any)) *Guard {
 
 	g.applyPools(cfg, nil, nil)
 	return g
+}
+
+// assignPoolCacheGens assigns an immutable monotonic cacheGen to every
+// parsedPool in next, preserving the previous generation only when the pool
+// existed in prev with the exact same backend signature.
+func (g *Guard) assignPoolCacheGens(prev, next *settings) {
+	assign := func(oldP, newP *parsedPool) {
+		if newP == nil {
+			return
+		}
+		if oldP != nil && oldP.cacheGen != 0 && oldP.cacheSig == newP.cacheSig {
+			newP.cacheGen = oldP.cacheGen
+			return
+		}
+		newP.cacheGen = g.nextPoolGen.Add(1)
+	}
+	var oldDef *parsedPool
+	if prev != nil {
+		oldDef = prev.defaultPool
+	}
+	assign(oldDef, next.defaultPool)
+	for name, np := range next.pools {
+		var op *parsedPool
+		if prev != nil {
+			op = prev.pools[name]
+		}
+		assign(op, np)
+	}
 }
 
 func (g *Guard) config() *settings { return g.cfg.Load() }
@@ -466,14 +509,13 @@ func (g *Guard) applyPools(cfg *settings, rpcKnown, lcdKnown map[string]bool) {
 		}
 	}
 	if cfg.defaultPool != nil {
-		defState.syncBackendGeneration(cfg.defaultPool.rpcBackends, cfg.defaultPool.lcdBackends)
+		defState.setHeightGen(cfg.defaultPool.cacheGen)
 		defState.computeGate.applyConfigAndBackends(cfg.defaultPool.compute, cfg.defaultPool.lcdBackends, lcdKnown)
 		defState.abciGate.applyConfigAndBackends(cfg.defaultPool.abci, cfg.defaultPool.rpcBackends, true, rpcKnown)
 		defState.lcdABCIGate.applyConfigAndBackends(cfg.defaultPool.abci, cfg.defaultPool.lcdBackends, true, lcdKnown)
 		defState.simulateGate.applyConfigAndBackends(cfg.defaultPool.simulate, cfg.defaultPool.lcdBackends, lcdKnown)
 		defState.rpcSimulateGate.applyConfigAndBackends(simAsABCI(cfg.defaultPool.simulate), cfg.defaultPool.rpcBackends, true, rpcKnown)
 	} else {
-		defState.syncBackendGeneration(nil, nil)
 		defState.computeGate.applyConfigAndBackends(cfg.compute, nil, lcdKnown)
 		defState.abciGate.applyConfigAndBackends(cfg.abci, nil, true, rpcKnown)
 		defState.lcdABCIGate.applyConfigAndBackends(cfg.abci, nil, true, lcdKnown)
@@ -496,7 +538,7 @@ func (g *Guard) applyPools(cfg *settings, rpcKnown, lcdKnown map[string]bool) {
 			}
 			g.pools[name] = ps
 		}
-		ps.syncBackendGeneration(pp.rpcBackends, pp.lcdBackends)
+		ps.setHeightGen(pp.cacheGen)
 		ps.computeGate.applyConfigAndBackends(pp.compute, pp.lcdBackends, lcdKnown)
 		ps.abciGate.applyConfigAndBackends(pp.abci, pp.rpcBackends, true, rpcKnown)
 		ps.lcdABCIGate.applyConfigAndBackends(pp.abci, pp.lcdBackends, true, lcdKnown)
@@ -507,7 +549,6 @@ func (g *Guard) applyPools(cfg *settings, rpcKnown, lcdKnown map[string]bool) {
 		if seen[name] {
 			continue
 		}
-		ps.syncBackendGeneration(nil, nil)
 		ps.computeGate.applyConfigAndBackends(cfg.compute, nil, nil)
 		ps.abciGate.applyConfigAndBackends(cfg.abci, nil, true, nil)
 		ps.lcdABCIGate.applyConfigAndBackends(cfg.abci, nil, true, nil)
@@ -542,6 +583,7 @@ func (g *Guard) Apply(cfg *settings) {
 	g.applyMu.Lock()
 	defer g.applyMu.Unlock()
 
+	g.assignPoolCacheGens(g.cfg.Load(), cfg)
 	rpcKnown, lcdKnown := g.snapshotKnownHealth()
 	g.applyPools(cfg, rpcKnown, lcdKnown)
 
@@ -980,7 +1022,7 @@ func (g *Guard) probeRPCAll(ctx context.Context) {
 				}
 			}
 			if maxH > 0 {
-				ps.updateLatestHeight(maxH)
+				ps.updateLatestHeight(pp.cacheGen, maxH)
 			}
 		}
 		g.poolsMu.RLock()
@@ -1750,7 +1792,7 @@ func (h *RPCHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if ct, ok := classifyCacheable("rpc", pp.name, ps.backendGen.Load(), r, reqBody.bytes(), ps.latestHeight.Load(), h.guard.config().cache); ok {
+	if ct, ok := classifyCacheable("rpc", pp.name, pp.cacheGen, r, reqBody.bytes(), ps.getLatestHeight(pp.cacheGen), h.guard.config().cache); ok {
 		if h.guard.serveCached(w, r, pp, ps, "rpc", ct, false) {
 			reqBody.releaseAll()
 			return
@@ -1879,7 +1921,7 @@ func (h *LCDHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		gatedList := isGatedLCDListOrSearch(r.Method, rawPath, r.Header.Get("Content-Type"))
 		if !isABCI {
-			if ct, ok := classifyCacheable("lcd", pp.name, ps.backendGen.Load(), r, reqBody.bytes(), ps.latestHeight.Load(), h.guard.config().cache); ok {
+			if ct, ok := classifyCacheable("lcd", pp.name, pp.cacheGen, r, reqBody.bytes(), ps.getLatestHeight(pp.cacheGen), h.guard.config().cache); ok {
 				if h.guard.serveCached(w, r, pp, ps, "lcd", ct, gatedList) {
 					reqBody.releaseAll()
 					return
@@ -1984,22 +2026,22 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 		}
 	}
 
-	doAttempt := func(backend *url.URL) (*cachedResponse, bool, error) {
+	doAttempt := func(reqCtx context.Context, backend *url.URL) (*cachedResponse, bool, error) {
 		target := *backend
 		target.Path = joinPath(backend.Path, ct.canonPath)
 		target.RawQuery = ct.canonQuery
-		outReq, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, target.String(), nil)
+		outReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target.String(), nil)
 		if err != nil {
 			return nil, false, err
 		}
 		// Build the shared upstream request strictly from a minimal header
-		// allowlist so client headers (Grpc-Metadata-*, Range, If-*,
-		// Accept-Encoding, etc.) can never poison cached or coalesced replies.
+		// allowlist and target Host so client headers can never vary or
+		// poison cached or coalesced replies.
 		outReq.Header.Set("Accept", "application/json")
 		if ct.origin != "" {
 			outReq.Header.Set("Origin", ct.origin)
 		}
-		outReq.Host = r.Host
+		outReq.Host = backend.Host
 
 		cnt := tracker.inc(backend.String())
 		defer cnt.Add(-1)
@@ -2026,7 +2068,9 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 			n, rerr := lr.Read(chunk[:])
 			if n > 0 {
 				if !g.replyBudget.tryAcquire(leaderIP, int64(n), replyLimit, replyIPLimit) {
-					_, _ = io.Copy(io.Discard, resp.Body)
+					if gatedLCD {
+						_, _ = io.Copy(io.Discard, resp.Body)
+					}
 					return nil, false, &cacheFetchStatusError{
 						status: http.StatusServiceUnavailable,
 						msg:    "reply memory budget exhausted, retry",
@@ -2044,8 +2088,13 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 			}
 		}
 		if len(body) > maxCacheFetchBytes {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			return nil, false, &cacheFetchStatusError{status: http.StatusBadGateway, msg: "response too large"}
+			if gatedLCD {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				return nil, false, &cacheFetchStatusError{status: http.StatusBadGateway, msg: "response too large"}
+			}
+			// Non-gated routes stream arbitrarily large replies; close and
+			// fall back to normal streaming proxy instead of failing with 502.
+			return nil, false, errCacheBypass
 		}
 		respHdr := make(http.Header, len(resp.Header))
 		for k, vs := range resp.Header {
@@ -2054,7 +2103,7 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 		stripHopByHop(respHdr)
 		if resp.StatusCode == http.StatusOK {
 			if h := extractLatestHeight(kind, ct.cleanPath, body); h > 0 {
-				ps.updateLatestHeight(h)
+				ps.updateLatestHeight(pp.cacheGen, h)
 			}
 		}
 		cacheable := isCacheableResponse(kind, ct.cleanPath, resp.StatusCode, respHdr, body, cfg.cache.maxEntryBytes)
@@ -2066,8 +2115,10 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 	}
 
 	if gatedLCD && ps != nil && ps.lcdABCIGate != nil {
-		// Charge leaderIP for per-IP fairness; followers fall back independently
-		// on errCacheBypass if this flight hits a leader-specific 429.
+		// Queue wait remains cancellable via fetchCtx, but once a backend slot
+		// is held we detach upstream execution (matching serveGatedABCI) and
+		// defer slot release so client disconnect or panic cannot leak/free a
+		// busy backend slot early.
 		var exclude map[string]bool
 		hadDialFail := false
 		for attempt := 0; attempt < maxDialFailoverTries; attempt++ {
@@ -2084,8 +2135,12 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 			default:
 				return nil, false, context.Canceled
 			}
-			cr, cacheable, err := doAttempt(b.target)
-			ps.lcdABCIGate.release(b, leaderIP)
+			cr, cacheable, err := func() (*cachedResponse, bool, error) {
+				defer ps.lcdABCIGate.release(b, leaderIP)
+				execCtx, execCancel := context.WithTimeout(context.WithoutCancel(fetchCtx), timeout)
+				defer execCancel()
+				return doAttempt(execCtx, b.target)
+			}()
 			if err != nil {
 				if isDialError(err) && attempt < maxDialFailoverTries-1 && fetchCtx.Err() == nil {
 					b.errors.Add(1)
@@ -2121,7 +2176,7 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 	}
 	var lastErr error
 	for _, backend := range backends {
-		cr, cacheable, err := doAttempt(backend)
+		cr, cacheable, err := doAttempt(fetchCtx, backend)
 		if err != nil {
 			lastErr = err
 			if isDialError(err) && fetchCtx.Err() == nil {

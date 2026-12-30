@@ -732,9 +732,32 @@ func TestMicroCacheHeaderPoisoningCORSAndUncacheableIsolation(t *testing.T) {
 		t.Fatalf("normal request contaminated by Range: %d %s", cNorm, bNorm)
 	}
 
-	// 4. All waiters disconnecting cancels the detached cache flight immediately.
+	// 4. All waiters disconnecting cancels an ungated flight and is observed by backend context.
+	cancelObserved := make(chan struct{}, 1)
+	cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"syncing":false}`))
+			return
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case cancelObserved <- struct{}{}:
+			default:
+			}
+		case <-gate:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer cancelSrv.Close()
+	_, _, cancelLCDAddr := startGuard(t, testConfig(t, nil, []string{cancelSrv.URL}))
+
 	ctxC, cancelC := context.WithCancel(t.Context())
-	reqC, _ := http.NewRequestWithContext(ctxC, http.MethodGet, "http://"+lcdAddr+"/cosmos/bank/v1beta1/supply?pagination.limit=7", nil)
+	reqC, _ := http.NewRequestWithContext(ctxC, http.MethodGet, "http://"+cancelLCDAddr+"/cosmos/staking/v1beta1/validators", nil)
 	doneC := make(chan struct{})
 	go func() {
 		defer close(doneC)
@@ -745,8 +768,89 @@ func TestMicroCacheHeaderPoisoningCORSAndUncacheableIsolation(t *testing.T) {
 	}()
 	<-entered
 	cancelC()
-	<-doneC
+	select {
+	case <-cancelObserved:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("backend did not observe context cancellation after all waiters left")
+	}
 	close(gate)
+	<-doneC
+}
+
+func TestMicroCacheGatedDisconnectRetainsSlot(t *testing.T) {
+	var cur, peak atomic.Int64
+	gate := make(chan struct{})
+	var closeGateOnce sync.Once
+	closeGate := func() { closeGateOnce.Do(func() { close(gate) }) }
+	defer closeGate()
+	entered := make(chan struct{}, 16)
+
+	lcdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"syncing":false}`))
+			return
+		}
+		n := cur.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		entered <- struct{}{}
+		<-gate
+		cur.Add(-1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"supply":[]}`))
+	}))
+	defer lcdSrv.Close()
+
+	raw, _ := json.Marshal(Config{
+		LCDBackends: []BackendEntry{{Name: "lcd0", URL: lcdSrv.URL, HealthURL: lcdSrv.URL + "/health"}},
+		ABCI: ABCIConfig{
+			PerNodeMax:     2,
+			QueueMax:       intPtr(0),
+			QueueTimeoutMS: 500,
+		},
+	})
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, lcdAddr := startGuard(t, cfg)
+
+	// Launch 2 gated cached /supply requests from distinct IPs and abort both
+	// clients immediately after backend entry: backend slots MUST remain held
+	// while backend is still executing.
+	for i := 1; i <= 2; i++ {
+		ctx, cancel := context.WithCancel(t.Context())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s/cosmos/bank/v1beta1/supply?pagination.limit=%d", lcdAddr, i), nil)
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i))
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("request #%d did not reach backend", i)
+		}
+		cancel()
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	// 3rd request from a 3rd IP must get 429 because both backend slots are still held!
+	c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/cosmos/bank/v1beta1/supply?pagination.limit=3", "198.51.100.3")
+	closeGate()
+	if c != http.StatusTooManyRequests {
+		t.Fatalf("3rd gated cached /supply while 2 disconnected requests still running: got %d, want 429 (peak=%d)", c, peak.Load())
+	}
+	if peak.Load() > 2 {
+		t.Fatalf("gated cached /supply exceeded per_node_max=2: peak=%d", peak.Load())
+	}
 }
 
 func TestMicroCacheReloadBackendChangeInvalidatesAndResetsHeight(t *testing.T) {
@@ -777,36 +881,137 @@ func TestMicroCacheReloadBackendChangeInvalidatesAndResetsHeight(t *testing.T) {
 	if c1 != 200 || !strings.Contains(b1, `"chain":"old"`) {
 		t.Fatalf("initial cached tx: %d %s", c1, b1)
 	}
-	if g.pools[""].latestHeight.Load() != 100 {
-		t.Fatalf("initial latestHeight = %d, want 100", g.pools[""].latestHeight.Load())
+	gen1 := g.config().defaultPool.cacheGen
+	if g.pools[""].getLatestHeight(gen1) != 100 {
+		t.Fatalf("initial latestHeight = %d, want 100", g.pools[""].getLatestHeight(gen1))
 	}
 
 	// Reload pointing default pool at srv2: cache generation bumps and latestHeight resets.
 	cfg2 := testConfig(t, []string{srv2.URL}, []string{srv2.URL})
 	g.Apply(cfg2)
-	if g.pools[""].latestHeight.Load() != 0 {
-		t.Fatalf("latestHeight not reset on backend change: %d", g.pools[""].latestHeight.Load())
+	gen2 := g.config().defaultPool.cacheGen
+	if gen2 <= gen1 {
+		t.Fatalf("cacheGen did not advance on backend change: %d -> %d", gen1, gen2)
+	}
+	// Stale height update from old generation must be ignored.
+	g.pools[""].updateLatestHeight(gen1, 999999)
+	if g.pools[""].getLatestHeight(gen2) != 0 {
+		t.Fatalf("stale height update leaked across gen: %d", g.pools[""].getLatestHeight(gen2))
 	}
 	g.ProbeAll(t.Context())
-	if g.pools[""].latestHeight.Load() != 5 {
-		t.Fatalf("reprobed latestHeight = %d, want 5", g.pools[""].latestHeight.Load())
+	if g.pools[""].getLatestHeight(gen2) != 5 {
+		t.Fatalf("reprobed latestHeight = %d, want 5", g.pools[""].getLatestHeight(gen2))
 	}
 	c2, _, b2 := httpGet(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/txs/ABCD")
 	if c2 != 200 || !strings.Contains(b2, `"chain":"new"`) {
 		t.Fatalf("stale cached tx served after backend reload: %d %s", c2, b2)
 	}
+
+	// Named pool remove + re-add with new backend MUST never reuse old generation.
+	poolOldRaw, _ := json.Marshal(Config{
+		Pools: map[string]PoolConfig{
+			"p": {LCDBackends: []BackendEntry{{Name: "p0", URL: srv1.URL, HealthURL: srv1.URL + "/health"}}},
+		},
+		Hosts: map[string]HostConfig{"p.example.com": {Pool: "p"}},
+	})
+	poolOldCfg, err := ParseConfig(poolOldRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Apply(poolOldCfg)
+	g.ProbeAll(t.Context())
+
+	reqP, _ := http.NewRequest(http.MethodGet, "http://"+lcdAddr+"/cosmos/tx/v1beta1/txs/ABCD", nil)
+	reqP.Host = "p.example.com"
+	rP1, err := http.DefaultClient.Do(reqP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bP1, _ := io.ReadAll(rP1.Body)
+	rP1.Body.Close()
+	if !strings.Contains(string(bP1), `"chain":"old"`) {
+		t.Fatalf("pool p old: %s", string(bP1))
+	}
+
+	// Remove pool p, then re-add pool p pointing at srv2.
+	g.Apply(cfg2)
+	poolNewRaw, _ := json.Marshal(Config{
+		Pools: map[string]PoolConfig{
+			"p": {LCDBackends: []BackendEntry{{Name: "p0", URL: srv2.URL, HealthURL: srv2.URL + "/health"}}},
+		},
+		Hosts: map[string]HostConfig{"p.example.com": {Pool: "p"}},
+	})
+	poolNewCfg, err := ParseConfig(poolNewRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Apply(poolNewCfg)
+	g.ProbeAll(t.Context())
+
+	rP2, err := http.DefaultClient.Do(reqP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bP2, _ := io.ReadAll(rP2.Body)
+	rP2.Body.Close()
+	if !strings.Contains(string(bP2), `"chain":"new"`) {
+		t.Fatalf("pool p re-added served stale cache: %s", string(bP2))
+	}
 }
 
-func TestTrailingColonPaginationBypassRejectedAndV1Beta1GRPCBlocked(t *testing.T) {
-	for _, uri := range []string{
+func TestMicroCacheLargeResponseFallsBackToStreamingAndPanicRecovery(t *testing.T) {
+	// 1. Flight panic recovery never leaves inflight map stuck or panics process.
+	mc := newMicroCache(parsedCache{enabled: true, maxBytes: 1 << 20, maxEntryBytes: 1 << 16, shortTTL: time.Second})
+	_, _, err := mc.do(t.Context(), "198.51.100.1", "panic-key", time.Second, func(context.Context) (*cachedResponse, bool, error) {
+		panic("boom")
+	})
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("expected panic recovery error, got %v", err)
+	}
+	// Subsequent call on same key must not deadlock.
+	resp, _, err := mc.do(t.Context(), "198.51.100.1", "panic-key", time.Second, func(context.Context) (*cachedResponse, bool, error) {
+		return &cachedResponse{statusCode: 200, header: http.Header{}, body: []byte(`{"ok":true}`)}, true, nil
+	})
+	if err != nil || resp == nil {
+		t.Fatalf("post-panic call failed: %v", err)
+	}
+
+	// 2. Non-gated response > 16 MiB falls back cleanly to streaming (200 OK, not 502).
+	bigBody := `{"tx_response":{"txhash":"BEEF","height":"10","raw":"` + strings.Repeat("a", maxCacheFetchBytes+1024) + `"}}`
+	lcdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"syncing":false}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, bigBody)
+	}))
+	defer lcdSrv.Close()
+
+	_, _, lcdAddr := startGuard(t, testConfig(t, nil, []string{lcdSrv.URL}))
+	c, _, body := httpGet(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/txs/BEEF")
+	if c != http.StatusOK || len(body) != len(bigBody) {
+		t.Fatalf("large response streaming fallback: status=%d len=%d want 200 len=%d", c, len(body), len(bigBody))
+	}
+}
+
+func TestNonCanonicalRESTPathsRejected(t *testing.T) {
+	paths := []string{
 		"/secret/host/hosts:",
 		"/secret/checkpoint/tips:",
 		"/secret/program/programs:",
 		"/cosmos/bank/v1beta1/supply:",
 		"/secret/host/hosts%3a",
-	} {
+		"/cosmos/tx/v1beta1/txs:",
+		"/cosmos/base/tendermint/v1beta1/abci_query:?path=/store/bank/subspace",
+		"/cosmos/base/tendermint/v1beta1/abci_query:?path=/app/simulate",
+	}
+	for _, uri := range paths {
 		if why := lcdGET(uri); why != reasonParse {
-			t.Errorf("trailing colon %s: got %q, want %q", uri, why, reasonParse)
+			t.Errorf("GET %s: got %q, want %q", uri, why, reasonParse)
+		}
+		if why := CheckLCD(true, http.MethodGet, uri, "application/grpc-web", nil); why != reasonParse {
+			t.Errorf("GET %s with grpc-web content-type: got %q, want %q", uri, why, reasonParse)
 		}
 	}
 

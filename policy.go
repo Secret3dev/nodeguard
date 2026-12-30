@@ -2836,9 +2836,8 @@ func CheckLCD(withBody bool, method, uri, contentType string, body []byte) Reaso
 	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(rawPath)))
 	isGRPCWeb := isGRPCWebContentType(contentType)
-	// Reject trailing ':' on REST paths (grpc-gateway strips trailing empty
-	// custom-verb suffixes such as "/secret/host/hosts:").
-	if !isGRPCWeb && strings.HasSuffix(clean, ":") {
+	// Reject non-canonical trailing-colon paths unconditionally.
+	if strings.HasSuffix(clean, ":") {
 		return reasonParse
 	}
 	writes := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
