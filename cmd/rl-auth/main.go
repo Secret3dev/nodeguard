@@ -451,6 +451,26 @@ func (s *bucketShard) allow(key bucketKey, spec limitSpec, now time.Time) bool {
 	return allowed
 }
 
+func (s *bucketShard) extendGroupTTLs(tbl limitTable) {
+	s.mu.Lock()
+	for _, n := range s.entries {
+		spec, ok := tbl[n.key.group]
+		if !ok {
+			continue
+		}
+		effTTL := s.entryTTL
+		if spec.MinTTL > effTTL {
+			effTTL = spec.MinTTL
+		}
+		wantExp := n.ts.Add(effTTL)
+		if wantExp.After(n.expiresAt) {
+			n.expiresAt = wantExp
+			s.heapFixLocked(n)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *bucketShard) len() int {
 	s.mu.Lock()
 	n := len(s.entries)
@@ -574,7 +594,7 @@ func (b *Buckets) reloadInternal(initial, requireFile bool) error {
 	b.reloadMu.Lock()
 	defer b.reloadMu.Unlock()
 
-	fi, err := os.Stat(b.limitsPath)
+	f, err := os.OpenFile(b.limitsPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if requireFile {
@@ -589,6 +609,16 @@ func (b *Buckets) reloadInternal(initial, requireFile bool) error {
 			b.hasFailedSig = false
 			return nil
 		}
+		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, err)
+		if initial {
+			return err
+		}
+		return nil
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
 		b.warnf("rl-auth: warning: stat failed for %s: %v", b.limitsPath, err)
 		if initial {
 			return err
@@ -626,16 +656,7 @@ func (b *Buckets) reloadInternal(initial, requireFile bool) error {
 		return nil
 	}
 
-	f, err := os.Open(b.limitsPath)
-	if err != nil {
-		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, err)
-		if initial {
-			return err
-		}
-		return nil
-	}
 	raw, readErr := io.ReadAll(io.LimitReader(f, maxLimitsFileBytes+1))
-	_ = f.Close()
 	if readErr != nil {
 		b.warnf("rl-auth: warning: ignoring invalid limits file %s: %v", b.limitsPath, readErr)
 		if initial {
@@ -665,10 +686,28 @@ func (b *Buckets) reloadInternal(initial, requireFile bool) error {
 		return nil
 	}
 
+	prev := b.limits.Load()
 	b.limits.Store(&validated)
 	b.hasLoadedSig = true
 	b.loadedSig = sig
 	b.hasFailedSig = false
+
+	// If any group's refill TTL grew on reload, extend live bucket expiries
+	// so previously exhausted buckets are not swept early.
+	if prev != nil && len(*prev) > 0 {
+		needExtend := false
+		for group, spec := range validated {
+			if oldSpec, ok := (*prev)[group]; ok && spec.MinTTL > oldSpec.MinTTL {
+				needExtend = true
+				break
+			}
+		}
+		if needExtend {
+			for _, sh := range b.shards {
+				sh.extendGroupTTLs(validated)
+			}
+		}
+	}
 	return nil
 }
 

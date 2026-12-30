@@ -204,6 +204,16 @@ func (mc *microCache) putLocked(key string, resp *cachedResponse, ttl time.Durat
 	if mc.bytesUsed+sz > mc.cfg.maxBytes {
 		return
 	}
+	// Shrink slice capacity before caching so retained memory matches len(body).
+	if cap(resp.body) > len(resp.body) {
+		exact := make([]byte, len(resp.body))
+		copy(exact, resp.body)
+		resp = &cachedResponse{
+			statusCode: resp.statusCode,
+			header:     resp.header,
+			body:       exact,
+		}
+	}
 	e := &cacheEntry{
 		key:       key,
 		resp:      resp,

@@ -317,7 +317,7 @@ type Guard struct {
 	cfgGen      atomic.Uint64
 	nextPoolGen atomic.Uint64
 	applyMu     sync.Mutex
-	logf    func(string, ...any)
+	logf        func(string, ...any)
 
 	rpcHealthMu sync.Mutex
 	rpcHealth   map[string]*healthEntry
@@ -2019,6 +2019,9 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 	replyIPLimit := perIPReplyLimit(replyLimit)
 	leaderIP := g.clientIP(r)
 	if g.replyBudget.exhausted(leaderIP, replyLimit, replyIPLimit) {
+		if !gatedLCD {
+			return nil, false, errCacheBypass
+		}
 		return nil, false, &cacheFetchStatusError{
 			status: http.StatusServiceUnavailable,
 			msg:    "reply memory budget exhausted, retry",
@@ -2068,9 +2071,10 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 			n, rerr := lr.Read(chunk[:])
 			if n > 0 {
 				if !g.replyBudget.tryAcquire(leaderIP, int64(n), replyLimit, replyIPLimit) {
-					if gatedLCD {
-						_, _ = io.Copy(io.Discard, resp.Body)
+					if !gatedLCD {
+						return nil, false, errCacheBypass
 					}
+					_, _ = io.Copy(io.Discard, resp.Body)
 					return nil, false, &cacheFetchStatusError{
 						status: http.StatusServiceUnavailable,
 						msg:    "reply memory budget exhausted, retry",
@@ -2240,6 +2244,9 @@ func (g *Guard) serveCached(w http.ResponseWriter, r *http.Request, pp *parsedPo
 	bodyLen := int64(len(resp.body))
 	if bodyLen > 0 {
 		if !g.replyBudget.tryAcquire(clientIP, bodyLen, replyLimit, replyIPLimit) {
+			if !gatedLCD {
+				return false
+			}
 			g.setErrorWriteDeadline(w)
 			writeReplyBudget503(w)
 			flushResponse(w)

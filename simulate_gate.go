@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -59,6 +60,7 @@ type simulateIPEntry struct {
 	tokens     float64
 	lastRefill time.Time
 	lastSeen   time.Time
+	refillTTL  time.Duration
 	lruElem    *list.Element
 }
 
@@ -97,7 +99,11 @@ func (sl *simulateLimiter) pruneExpiredLocked(now time.Time, budget int) {
 	for e := sl.lru.Back(); e != nil && checked < budget; {
 		prev := e.Prev()
 		se := e.Value.(*simulateIPEntry)
-		if se.inFlight == 0 && now.Sub(se.lastSeen) > sl.idleTTL {
+		ttl := sl.idleTTL
+		if se.refillTTL > ttl {
+			ttl = se.refillTTL
+		}
+		if se.inFlight == 0 && now.Sub(se.lastSeen) > ttl {
 			sl.lru.Remove(e)
 			delete(sl.entries, se.ip)
 			sl.evictions.Add(1)
@@ -172,6 +178,12 @@ func (sl *simulateLimiter) acquire(clientIP string, perIPMax int, perIPRPS float
 			if burst < 1 {
 				burst = 1
 			}
+			refillSecs := math.Ceil(float64(burst) / perIPRPS)
+			const maxRefillSecs = float64(24 * 3600)
+			if refillSecs > maxRefillSecs {
+				refillSecs = maxRefillSecs
+			}
+			se.refillTTL = time.Duration(refillSecs) * time.Second
 			if !se.hasBucket {
 				se.tokens = float64(burst)
 				se.lastRefill = now
@@ -193,6 +205,7 @@ func (sl *simulateLimiter) acquire(clientIP string, perIPMax int, perIPRPS float
 			se.tokens -= 1.0
 		} else {
 			se.hasBucket = false
+			se.refillTTL = 0
 		}
 
 		if perIPMax > 0 {

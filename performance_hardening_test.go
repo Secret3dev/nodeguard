@@ -995,6 +995,97 @@ func TestMicroCacheLargeResponseFallsBackToStreamingAndPanicRecovery(t *testing.
 	}
 }
 
+func TestMicroCacheUngatedFallsBackToStreamingUnderReplyBudgetExhaustion(t *testing.T) {
+	big9M := `{"jsonrpc":"2.0","id":-1,"result":{"hash":"0x99","height":"10","raw":"` + strings.Repeat("b", 9<<20) + `"}}`
+	rpcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"result":{"sync_info":{"catching_up":false,"latest_block_height":"100"}}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/tx" {
+			_, _ = io.WriteString(w, big9M)
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"result":{"sync_info":{"latest_block_height":"100"}}}`))
+	}))
+	defer rpcSrv.Close()
+
+	// 64 MiB global budget -> 8 MiB per-IP limit, smaller than the 9 MiB /tx response.
+	raw, _ := json.Marshal(Config{
+		RPCBackends:           []BackendEntry{{Name: "rpc0", URL: rpcSrv.URL, HealthURL: rpcSrv.URL + "/health"}},
+		MaxInflightReplyBytes: 64 << 20,
+	})
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, rpcAddr, _ := startGuard(t, cfg)
+
+	// 1. Prime /status in cache, then fully exhaust global replyBudget -> /status still returns 200 (streaming fallback).
+	if c, _, _ := httpGet(t, "http://"+rpcAddr+"/status"); c != http.StatusOK {
+		t.Fatalf("prime /status: got %d, want 200", c)
+	}
+	limit := cfg.maxInflightReplyBytes
+	ipLim := perIPReplyLimit(limit)
+	// Fill global replyBudget across 8 distinct IPs.
+	for i := 0; i < 8; i++ {
+		if !g.replyBudget.tryAcquire(fmt.Sprintf("198.51.100.%d", i+1), ipLim, limit, ipLim) {
+			t.Fatalf("failed to fill replyBudget slot %d", i)
+		}
+	}
+	defer func() {
+		for i := 0; i < 8; i++ {
+			g.replyBudget.release(fmt.Sprintf("198.51.100.%d", i+1), ipLim)
+		}
+	}()
+	if c, _, _ := httpGetIP(t, "http://"+rpcAddr+"/status", "203.0.113.99"); c != http.StatusOK {
+		t.Fatalf("ungated /status under exhausted replyBudget: got %d, want 200", c)
+	}
+
+	// Release budget and verify 9 MiB /tx (> 8 MiB per-IP replyBudget) still succeeds with 200 via streaming fallback.
+	for i := 0; i < 8; i++ {
+		g.replyBudget.release(fmt.Sprintf("198.51.100.%d", i+1), ipLim)
+	}
+	c, _, body := httpGetIP(t, "http://"+rpcAddr+"/tx?hash=0x99", "203.0.113.88")
+	if c != http.StatusOK || len(body) != len(big9M) {
+		t.Fatalf("9 MiB ungated /tx under 8 MiB per-IP budget: got %d len=%d, want 200 len=%d", c, len(body), len(big9M))
+	}
+	// Re-acquire so defer doesn't underflow.
+	for i := 0; i < 8; i++ {
+		_ = g.replyBudget.tryAcquire(fmt.Sprintf("198.51.100.%d", i+1), ipLim, limit, ipLim)
+	}
+}
+
+func TestSimulateLimiterSlowRefillNotPrunedEarly(t *testing.T) {
+	now := time.Unix(10000, 0)
+	sl := newSimulateLimiter(100, 5*time.Minute)
+	sl.now = func() time.Time { return now }
+
+	// 0.01 rps, burst 15 -> 1500s to refill; empty the bucket.
+	for i := 0; i < 15; i++ {
+		if _, ok := sl.acquire("198.51.100.5", 0, 0.01, 15, 0); !ok {
+			t.Fatalf("burst req %d denied", i)
+		}
+	}
+	if _, ok := sl.acquire("198.51.100.5", 0, 0.01, 15, 0); ok {
+		t.Fatal("16th req must be denied")
+	}
+	// Advance 301s (> 5m idleTTL) and trigger pruning from another IP:
+	// entry must NOT be pruned early; only 3 tokens should have refilled (301 * 0.01 = 3.01).
+	now = now.Add(301 * time.Second)
+	_, _ = sl.acquire("198.51.100.6", 0, 0.01, 15, 0)
+	allowed := 0
+	for i := 0; i < 10; i++ {
+		if _, ok := sl.acquire("198.51.100.5", 0, 0.01, 15, 0); ok {
+			allowed++
+		}
+	}
+	if allowed != 3 {
+		t.Fatalf("after 301s idle at 0.01 rps: allowed=%d, want 3 (must not reset to 15)", allowed)
+	}
+}
+
 func TestNonCanonicalRESTPathsRejected(t *testing.T) {
 	paths := []string{
 		"/secret/host/hosts:",
