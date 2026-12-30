@@ -630,7 +630,7 @@ func TestSimulateAndCacheConfigValidation(t *testing.T) {
 	}
 }
 
-// ---- Blind C8 regressions: headers, CORS, singleflight safety, reload gen, trailing colon ----
+// ---- Cache isolation, singleflight lifecycle, reload gen, and path checks ----
 
 func TestMicroCacheHeaderPoisoningCORSAndUncacheableIsolation(t *testing.T) {
 	var hits atomic.Int64
