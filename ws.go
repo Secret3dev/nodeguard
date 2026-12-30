@@ -1919,7 +1919,23 @@ func (s *wsSession) clientToNode() {
 			var contractRel func()
 			computeCap := 0
 			isCompute := v.HasComputeABCI
-			if isCompute {
+			isSimulate := v.HasSimulateABCI
+			gate := s.ps.abciGate
+			gateIsHostPooled := false
+			if isSimulate {
+				rel, ok, simCfg := s.ps.simulateGate.acquireLimits(s.clientIP)
+				if !ok {
+					releaseMsg()
+					if err := s.writeClient(encodeFrame(opText, jsonRPCBusyError(&v, "simulate rate limit exceeded, retry"), false)); err != nil {
+						return
+					}
+					continue
+				}
+				contractRel = rel
+				computeCap = simCfg.perNodeMax
+				gate = s.ps.rpcSimulateGate
+				gateIsHostPooled = true
+			} else if isCompute {
 				pc := s.ps.computeGate.getConfig()
 				if pc.perContractMax > 0 || pc.perContractRPS > 0 {
 					contracts := v.ComputeContracts
@@ -1937,6 +1953,7 @@ func (s *wsSession) clientToNode() {
 					contractRel = rel
 				}
 				computeCap = pc.perNodeMax
+				gateIsHostPooled = true
 			}
 			acqCtx, acqCancel := context.WithCancel(context.Background())
 			stopWatcher := make(chan struct{})
@@ -1949,10 +1966,10 @@ func (s *wsSession) clientToNode() {
 			}()
 			var b *gatedBackend
 			var status int
-			if isCompute {
-				b, status = s.ps.abciGate.acquireForBackendCompute(acqCtx, s.clientIP, s.backendKey, computeCap)
+			if gateIsHostPooled {
+				b, status = gate.acquireForBackendCompute(acqCtx, s.clientIP, s.backendKey, computeCap)
 			} else {
-				b, status = s.ps.abciGate.acquireForBackend(acqCtx, s.clientIP, s.backendKey, 0)
+				b, status = gate.acquireForBackend(acqCtx, s.clientIP, s.backendKey, 0)
 			}
 			close(stopWatcher)
 			acqCancel()
@@ -1965,6 +1982,9 @@ func (s *wsSession) clientToNode() {
 					return
 				}
 				errMsg := "abci_query queue full, retry"
+				if isSimulate {
+					errMsg = "simulate queue full, retry"
+				}
 				if status == http.StatusServiceUnavailable {
 					errMsg = "no healthy backend"
 				}
@@ -1975,7 +1995,7 @@ func (s *wsSession) clientToNode() {
 			}
 			quotedNonce := []byte(strconv.Quote(nonce))
 			forwardMsg = rewritten
-			timeout := s.ps.abciGate.backendTimeout()
+			timeout := gate.backendTimeout()
 			var relOnce sync.Once
 			pending = &wsPendingABCI{
 				deadline:    time.Now().Add(timeout),
@@ -1984,7 +2004,7 @@ func (s *wsSession) clientToNode() {
 				origID:      origID,
 				release: func() {
 					relOnce.Do(func() {
-						s.ps.abciGate.releaseCompute(b, isCompute, s.clientIP)
+						gate.releaseCompute(b, gateIsHostPooled, s.clientIP)
 						if contractRel != nil {
 							contractRel()
 						}

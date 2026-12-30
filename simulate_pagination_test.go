@@ -15,7 +15,9 @@ import (
 	"time"
 )
 
-// ---- tx simulate routing through ComputeGate and ContractLimiter -----------
+func floatPtr(v float64) *float64 { return &v }
+
+// ---- tx simulate routing through dedicated SimulateGate --------------------
 
 func TestSimulatePathClassificationAndBucket(t *testing.T) {
 	for _, p := range []string{
@@ -27,15 +29,14 @@ func TestSimulatePathClassificationAndBucket(t *testing.T) {
 		"/cosmos.tx.v1beta1.service/simulate",
 		"/cosmos.tx.v1beta1.Service/%53imulate",
 	} {
-		if !isComputePath(p) {
-			t.Errorf("isComputePath(%q) = false, want true", p)
+		if !isSimulatePath(p) {
+			t.Errorf("isSimulatePath(%q) = false, want true", p)
 		}
-		if got := computeSyntheticBucket(p); got != syntheticTxSimulateBucket {
-			t.Errorf("computeSyntheticBucket(%q) = %q, want %q", p, got, syntheticTxSimulateBucket)
+		if isComputePath(p) {
+			t.Errorf("isComputePath(%q) = true, want false (decoupled into SimulateGate)", p)
 		}
-		got, invalid := extractContractAddress(p, "", nil)
-		if invalid || got != syntheticTxSimulateBucket {
-			t.Errorf("extractContractAddress(%q) = (%q, %v), want (%q, false)", p, got, invalid, syntheticTxSimulateBucket)
+		if got := computeSyntheticBucket(p); got != "" {
+			t.Errorf("computeSyntheticBucket(%q) = %q, want empty (decoupled from compute buckets)", p, got)
 		}
 	}
 
@@ -51,11 +52,14 @@ func TestSimulatePathClassificationAndBucket(t *testing.T) {
 		"/app/%73imulate",
 		"/cosmos.tx.v1beta1.Service/Simulate",
 	} {
-		if !isABCIComputePath(p) {
-			t.Errorf("isABCIComputePath(%q) = false, want true", p)
+		if !isABCISimulatePath(p) {
+			t.Errorf("isABCISimulatePath(%q) = false, want true", p)
 		}
-		if got := computeSyntheticBucket(p); got != syntheticTxSimulateBucket {
-			t.Errorf("computeSyntheticBucket(%q) = %q, want %q", p, got, syntheticTxSimulateBucket)
+		if isABCIComputePath(p) {
+			t.Errorf("isABCIComputePath(%q) = true, want false (decoupled into SimulateGate)", p)
+		}
+		if got := computeSyntheticBucket(p); got != "" {
+			t.Errorf("computeSyntheticBucket(%q) = %q, want empty", p, got)
 		}
 	}
 
@@ -65,11 +69,11 @@ func TestSimulatePathClassificationAndBucket(t *testing.T) {
 		"/cosmos/tx/v1beta1/simulatex",
 		"/cosmos.tx.v1beta1.Service/BroadcastTx",
 	} {
-		if isComputePath(p) {
-			t.Errorf("isComputePath(%q) = true, want false", p)
+		if isSimulatePath(p) || isComputePath(p) {
+			t.Errorf("path %q matched simulate/compute unexpectedly", p)
 		}
-		if isABCIComputePath(p) {
-			t.Errorf("isABCIComputePath(%q) = true, want false", p)
+		if isABCISimulatePath(p) || isABCIComputePath(p) {
+			t.Errorf("abci path %q matched simulate/compute unexpectedly", p)
 		}
 		if got := computeSyntheticBucket(p); got != "" {
 			t.Errorf("computeSyntheticBucket(%q) = %q, want empty", p, got)
@@ -77,38 +81,47 @@ func TestSimulatePathClassificationAndBucket(t *testing.T) {
 	}
 
 	// Non-protobuf tx bytes on /app/simulate and dot-segment trailing paths
-	// map to syntheticTxSimulateBucket without being rejected as malformed protobuf.
+	// route to SimulateGate without being rejected as malformed protobuf.
 	for _, p := range []string{"/app/simulate", "/app/simulate/..", "/app/simulate/../../x", "/app/simulate/%2e%2e/x", "/app/simulate/../store/acc/key"} {
 		v := CheckJSONRPC([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"abci_query","params":{"path":%q,"data":"0102"}}`, p)))
-		if v.Reason != allow || !v.HasABCIQuery || !v.HasComputeABCI || v.InvalidComputeData {
-			t.Fatalf("JSON-RPC %s verdict = %+v, want allowed compute abci_query", p, v)
-		}
-		if len(v.ComputeContracts) != 1 || v.ComputeContracts[0] != syntheticTxSimulateBucket {
-			t.Fatalf("JSON-RPC %s contracts = %v, want [%s]", p, v.ComputeContracts, syntheticTxSimulateBucket)
+		if v.Reason != allow || !v.HasABCIQuery || !v.HasSimulateABCI || v.HasComputeABCI || v.InvalidComputeData {
+			t.Fatalf("JSON-RPC %s verdict = %+v, want allowed simulate abci_query", p, v)
 		}
 	}
 
-	// Batch containing /app/simulate abci_query is rejected as a compute batch.
+	// Batch containing /app/simulate abci_query is rejected as a heavy/simulate batch.
 	batchV := CheckJSONRPC([]byte(`[{"jsonrpc":"2.0","id":1,"method":"status"},{"jsonrpc":"2.0","id":2,"method":"abci_query","params":{"path":"/app/simulate","data":"0102"}}]`))
 	if batchV.Reason != reasonBatchABCI {
 		t.Fatalf("batch /app/simulate verdict = %q, want %q", batchV.Reason, reasonBatchABCI)
 	}
 }
 
-func TestSimulateSharedComputeHostPoolAndContractLimiter(t *testing.T) {
+func TestSimulateDedicatedGateAndIsolationFromCompute(t *testing.T) {
 	lcd := newFakeLCD(t, "lcd0", 0)
 	rpc := newFakeRPC(t)
 	hold := lcd.holdAll()
 
-	// Both RPC and LCD backends share host 127.0.0.1 with per_node_max=1 and per_contract_max=1.
+	// Both RPC and LCD backends share host 127.0.0.1.
+	// SimulateGate has per_node_max=1; ComputeGate has its own per_node_max=1
+	// and restrictive per_contract_rps=0.01 (which must NOT choke simulate).
 	raw, _ := json.Marshal(Config{
 		RPCBackends: []BackendEntry{{Name: "rpc0", URL: rpc.srv.URL, HealthURL: rpc.srv.URL + "/health"}},
 		LCDBackends: []BackendEntry{{Name: "lcd0", URL: lcd.srv.URL, HealthURL: lcd.srv.URL + "/health"}},
 		Compute: ComputeConfig{
+			PerNodeMax:       1,
+			QueueMax:         intPtr(0),
+			QueueTimeoutMS:   500,
+			PerContractMax:   1,
+			PerContractRPS:   0.01,
+			PerContractBurst: 1,
+		},
+		Simulate: SimulateConfig{
 			PerNodeMax:     1,
 			QueueMax:       intPtr(0),
 			QueueTimeoutMS: 500,
-			PerContractMax: 1,
+			PerIPMax:       intPtr(4),
+			PerIPRPS:       floatPtr(50),
+			PerIPBurst:     50,
 		},
 		ABCI: ABCIConfig{
 			PerNodeMax:     4,
@@ -123,7 +136,7 @@ func TestSimulateSharedComputeHostPoolAndContractLimiter(t *testing.T) {
 	_, rpcAddr, lcdAddr := startGuard(t, cfg)
 
 	// Hold an LCD REST /cosmos/tx/v1beta1/simulate request in flight.
-	done := make(chan int, 1)
+	done := make(chan int, 2)
 	go func() {
 		resp, err := http.Post("http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", strings.NewReader(`{"tx_bytes":"AQI="}`))
 		if err != nil {
@@ -141,7 +154,7 @@ func TestSimulateSharedComputeHostPoolAndContractLimiter(t *testing.T) {
 		t.Fatal("held LCD simulate did not reach backend")
 	}
 
-	// 1. Concurrent LCD REST simulate -> 429.
+	// 1. Concurrent LCD REST simulate -> 429 (simulate per_node_max=1).
 	resp, err := http.Post("http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", strings.NewReader(`{"tx_bytes":"AQI="}`))
 	if err != nil {
 		t.Fatal(err)
@@ -162,9 +175,17 @@ func TestSimulateSharedComputeHostPoolAndContractLimiter(t *testing.T) {
 		t.Fatalf("concurrent gRPC-Web simulate: got %d, want 429", resp.StatusCode)
 	}
 
-	// 3. Concurrent LCD /compute/ query shares physical computeHostPool -> 429.
-	if c, _, _ := httpGet(t, "http://"+lcdAddr+"/compute/v1beta1/query/secret1examplecontractsim000000000000000000/abcd"); c != http.StatusTooManyRequests {
-		t.Fatalf("concurrent LCD compute query while simulate holds host slot: got %d, want 429", c)
+	// 3. Concurrent LCD /compute/ query is NOT blocked by simulate (independent pools).
+	go func() {
+		c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+testBech32Addr("secret", 63)+"/abcd", "198.51.100.73")
+		done <- c
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && lcd.cur.Load() < 2 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if lcd.cur.Load() < 2 {
+		t.Fatalf("concurrent LCD compute query was blocked by SimulateGate: in_flight=%d", lcd.cur.Load())
 	}
 
 	// 4. Concurrent LCD REST abci_query /app/simulate -> 429.
@@ -183,7 +204,7 @@ func TestSimulateSharedComputeHostPoolAndContractLimiter(t *testing.T) {
 		t.Fatalf("concurrent LCD gRPC-Web ABCIQuery /app/simulate: got %d, want 429", resp.StatusCode)
 	}
 
-	// 6. Concurrent RPC GET /abci_query?path="/app/simulate" -> 429.
+	// 6. Concurrent RPC GET /abci_query?path="/app/simulate" -> 429 (shared simulateHosts).
 	if c, _, _ := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/app/simulate"&data=0x0102`); c != http.StatusTooManyRequests {
 		t.Fatalf("concurrent RPC GET /abci_query /app/simulate: got %d, want 429", c)
 	}
@@ -210,15 +231,17 @@ func TestSimulateSharedComputeHostPoolAndContractLimiter(t *testing.T) {
 		t.Fatalf("concurrent WS /app/simulate = %v, want error -32005", wsOut)
 	}
 
-	// 9. Plain non-compute RPC abci_query still succeeds while simulate holds the compute slot.
+	// 9. Plain non-compute RPC abci_query still succeeds while simulate holds the simulate slot.
 	if c, _, _ := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/store/acc/key"&data=0x01`); c != http.StatusOK {
 		t.Fatalf("plain RPC abci_query while simulate held: got %d, want 200", c)
 	}
 
-	// Release held simulate and confirm every simulate path now succeeds.
+	// Release held simulate + compute and confirm every simulate path now succeeds.
 	close(hold)
-	if c := <-done; c != http.StatusOK {
-		t.Fatalf("held LCD simulate: got %d, want 200", c)
+	for i := 0; i < 2; i++ {
+		if c := <-done; c != http.StatusOK {
+			t.Fatalf("held request #%d: got %d, want 200", i, c)
+		}
 	}
 
 	resp, err = http.Post("http://"+lcdAddr+"/cosmos.tx.v1beta1.Service/Simulate", "application/grpc-web+proto", bytes.NewReader(grpcSimBody))
@@ -246,20 +269,31 @@ func TestSimulateSharedComputeHostPoolAndContractLimiter(t *testing.T) {
 	}
 }
 
-func TestSimulatePerBucketIsolationFromContracts(t *testing.T) {
+func TestSimulatePerIPAndGlobalCapDecoupledFromPerContract(t *testing.T) {
 	lcd := newFakeLCD(t, "lcd0", 0)
 	rpc := newFakeRPC(t)
 	hold := lcd.holdAll()
 
-	// per_node_max=4 leaves plenty of node capacity, while per_contract_max=1 isolates __tx_simulate__.
+	// per_node_max=16, per_ip_max=1, global_max=2, while Compute has tiny per_contract_max=1, per_contract_rps=0.01.
 	raw, _ := json.Marshal(Config{
 		RPCBackends: []BackendEntry{{Name: "rpc0", URL: rpc.srv.URL, HealthURL: rpc.srv.URL + "/health"}},
 		LCDBackends: []BackendEntry{{Name: "lcd0", URL: lcd.srv.URL, HealthURL: lcd.srv.URL + "/health"}},
 		Compute: ComputeConfig{
-			PerNodeMax:     4,
+			PerNodeMax:       4,
+			QueueMax:         intPtr(0),
+			QueueTimeoutMS:   500,
+			PerContractMax:   1,
+			PerContractRPS:   0.01,
+			PerContractBurst: 1,
+		},
+		Simulate: SimulateConfig{
+			PerNodeMax:     16,
 			QueueMax:       intPtr(0),
 			QueueTimeoutMS: 500,
-			PerContractMax: 1,
+			PerIPMax:       intPtr(1),
+			PerIPRPS:       floatPtr(50),
+			PerIPBurst:     50,
+			GlobalMax:      2,
 		},
 		ABCI: ABCIConfig{
 			PerNodeMax:     4,
@@ -274,28 +308,27 @@ func TestSimulatePerBucketIsolationFromContracts(t *testing.T) {
 	_, rpcAddr, lcdAddr := startGuard(t, cfg)
 
 	done := make(chan int, 2)
+	// IP A holds 1 simulate slot on LCD.
 	go func() {
-		resp, err := http.Post("http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", strings.NewReader(`{"tx_bytes":"AQI="}`))
-		if err != nil {
-			done <- 0
-			return
-		}
-		resp.Body.Close()
-		done <- resp.StatusCode
+		c, _, _ := httpPostIP(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", "198.51.100.10", []byte(`{"tx_bytes":"AQI="}`))
+		done <- c
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && lcd.cur.Load() < 1 {
 		time.Sleep(5 * time.Millisecond)
 	}
-
-	// Second simulate via RPC /app/simulate hits the shared __tx_simulate__ bucket -> 429.
-	if c, _, _ := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/app/simulate"`); c != http.StatusTooManyRequests {
-		t.Fatalf("RPC /app/simulate under per_contract_max=1: got %d, want 429", c)
+	if lcd.cur.Load() < 1 {
+		t.Fatal("IP A simulate did not reach backend")
 	}
 
-	// A distinct contract query is NOT blocked by __tx_simulate__ when node slots remain.
+	// Same IP A via RPC /app/simulate hits per_ip_max=1 -> 429.
+	if c, _, _ := httpGetIP(t, "http://"+rpcAddr+`/abci_query?path="/app/simulate"`, "198.51.100.10"); c != http.StatusTooManyRequests {
+		t.Fatalf("same IP A RPC /app/simulate under per_ip_max=1: got %d, want 429", c)
+	}
+
+	// Distinct IP B succeeds concurrently (not blocked by IP A or per_contract_max=1).
 	go func() {
-		c, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+testBech32Addr("secret", 60)+"/abcd", "198.51.100.71")
+		c, _, _ := httpPostIP(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", "198.51.100.11", []byte(`{"tx_bytes":"AQI="}`))
 		done <- c
 	}()
 	deadline = time.Now().Add(2 * time.Second)
@@ -303,13 +336,18 @@ func TestSimulatePerBucketIsolationFromContracts(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if lcd.cur.Load() < 2 {
-		t.Fatalf("distinct contract query was blocked by __tx_simulate__ bucket: in_flight=%d", lcd.cur.Load())
+		t.Fatalf("distinct IP B simulate was blocked: in_flight=%d", lcd.cur.Load())
+	}
+
+	// Distinct IP C hits global_max=2 -> 429.
+	if c, _, _ := httpPostIP(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", "198.51.100.12", []byte(`{"tx_bytes":"AQI="}`)); c != http.StatusTooManyRequests {
+		t.Fatalf("distinct IP C under global_max=2: got %d, want 429", c)
 	}
 
 	close(hold)
 	for i := 0; i < 2; i++ {
 		if c := <-done; c != http.StatusOK {
-			t.Fatalf("held request #%d: got %d, want 200", i, c)
+			t.Fatalf("held simulate #%d: got %d, want 200", i, c)
 		}
 	}
 }
@@ -755,7 +793,7 @@ func TestCosmWasmComputeGateAndContractLimiter(t *testing.T) {
 	}
 }
 
-func TestSimulatePerBucketRPSAndPaginationHTTP(t *testing.T) {
+func TestSimulatePerIPRPSAndPaginationHTTP(t *testing.T) {
 	lcd := newFakeLCD(t, "lcd0", 0)
 	rpc := newFakeRPC(t)
 	raw, _ := json.Marshal(Config{
@@ -766,7 +804,14 @@ func TestSimulatePerBucketRPSAndPaginationHTTP(t *testing.T) {
 			QueueMax:         intPtr(0),
 			QueueTimeoutMS:   500,
 			PerContractRPS:   0.01,
-			PerContractBurst: 2,
+			PerContractBurst: 1,
+		},
+		Simulate: SimulateConfig{
+			PerNodeMax:     16,
+			QueueMax:       intPtr(0),
+			QueueTimeoutMS: 500,
+			PerIPRPS:       floatPtr(0.01),
+			PerIPBurst:     2,
 		},
 	})
 	cfg, err := ParseConfig(raw)
@@ -775,29 +820,25 @@ func TestSimulatePerBucketRPSAndPaginationHTTP(t *testing.T) {
 	}
 	_, rpcAddr, lcdAddr := startGuard(t, cfg)
 
-	// Burst of 2 across LCD REST simulate + gRPC-Web simulate consumes the __tx_simulate__ bucket.
-	resp, err := http.Post("http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", strings.NewReader(`{"tx_bytes":"AQI="}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("1st simulate: got %d, want 200", resp.StatusCode)
+	// Burst of 2 from IP A across LCD REST simulate + gRPC-Web simulate consumes IP A's bucket
+	// (despite Compute.PerContractBurst=1, which no longer affects simulate).
+	if c, _, _ := httpPostIP(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", "198.51.100.31", []byte(`{"tx_bytes":"AQI="}`)); c != http.StatusOK {
+		t.Fatalf("1st simulate IP A: got %d, want 200", c)
 	}
 
 	grpcSimBody := grpcWebFrame(pbString(2, "\x01\x02"))
-	resp, err = http.Post("http://"+lcdAddr+"/cosmos.tx.v1beta1.Service/Simulate", "application/grpc-web+proto", bytes.NewReader(grpcSimBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("2nd simulate (gRPC-Web): got %d, want 200", resp.StatusCode)
+	if c, _, _ := httpPostIP(t, "http://"+lcdAddr+"/cosmos.tx.v1beta1.Service/Simulate", "application/grpc-web+proto", "198.51.100.31", grpcSimBody); c != http.StatusOK {
+		t.Fatalf("2nd simulate IP A (gRPC-Web): got %d, want 200", c)
 	}
 
-	// 3rd simulate via RPC /app/simulate hits per-bucket RPS -> 429.
-	if c, _, _ := httpGet(t, "http://"+rpcAddr+`/abci_query?path="/app/simulate"&data=0x0102`); c != http.StatusTooManyRequests {
-		t.Fatalf("3rd simulate (RPC /app/simulate) after burst exhausted: got %d, want 429", c)
+	// 3rd simulate from same IP A via RPC /app/simulate hits per-IP RPS -> 429.
+	if c, _, _ := httpGetIP(t, "http://"+rpcAddr+`/abci_query?path="/app/simulate"&data=0x0102`, "198.51.100.31"); c != http.StatusTooManyRequests {
+		t.Fatalf("3rd simulate IP A (RPC /app/simulate) after burst exhausted: got %d, want 429", c)
+	}
+
+	// Distinct IP B immediately succeeds (independent per-IP token bucket).
+	if c, _, _ := httpPostIP(t, "http://"+lcdAddr+"/cosmos/tx/v1beta1/simulate", "application/json", "198.51.100.32", []byte(`{"tx_bytes":"AQI="}`)); c != http.StatusOK {
+		t.Fatalf("simulate IP B while IP A limited: got %d, want 200", c)
 	}
 
 	// HTTP end-to-end 400 checks for LCD page bound and RPC search page/per_page bounds.

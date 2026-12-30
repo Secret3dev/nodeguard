@@ -552,24 +552,24 @@ func TestABCIQueryPaginationCapsGETPOSTWSAndLCD(t *testing.T) {
 	quotedHexReq, _ := http.NewRequest(http.MethodGet,
 		fmt.Sprintf(`http://127.0.0.1/abci_query?path="/secret.compute.v1beta1.Query/QuerySecretContract"&data="%s"`,
 			hex.EncodeToString(pbString(1, contract))), nil)
-	if isABCI, isCompute, invalid, _ := inspectRPCABCI(quotedHexReq, nil, nil); !isABCI || !isCompute || !invalid {
-		t.Fatalf("inspectRPCABCI quoted hex data = (%v,%v,%v), want (true,true,true)", isABCI, isCompute, invalid)
+	if isABCI, isCompute, isSim, invalid, _ := inspectRPCABCI(quotedHexReq, nil, nil); !isABCI || !isCompute || isSim || !invalid {
+		t.Fatalf("inspectRPCABCI quoted hex data = (%v,%v,%v,%v), want (true,true,false,true)", isABCI, isCompute, isSim, invalid)
 	}
 	unquotedHexReq, _ := http.NewRequest(http.MethodGet,
 		fmt.Sprintf(`http://127.0.0.1/abci_query?path="/secret.compute.v1beta1.Query/QuerySecretContract"&data=%s`,
 			hex.EncodeToString(pbString(1, contract))), nil)
-	if isABCI, isCompute, invalid, _ := inspectRPCABCI(unquotedHexReq, nil, nil); !isABCI || !isCompute || !invalid {
-		t.Fatalf("inspectRPCABCI unquoted non-0x data = (%v,%v,%v), want (true,true,true)", isABCI, isCompute, invalid)
+	if isABCI, isCompute, isSim, invalid, _ := inspectRPCABCI(unquotedHexReq, nil, nil); !isABCI || !isCompute || isSim || !invalid {
+		t.Fatalf("inspectRPCABCI unquoted non-0x data = (%v,%v,%v,%v), want (true,true,false,true)", isABCI, isCompute, isSim, invalid)
 	}
 	// JSON-escaped quoted protobuf payload: field 5 (32 bytes) + field 1 (45-byte contract) + field 2 ("abcd").
 	escapedComputeData := `"* \u0061` + strings.Repeat("a", 31) + `\u000a-` + contract + `\u0012\u0004abcd"`
 	escapedComputeReq, _ := http.NewRequest(http.MethodGet,
 		"http://127.0.0.1/abci_query?path="+url.QueryEscape(`"/secret.compute.v1beta1.Query/QuerySecretContract"`)+
 			"&data="+url.QueryEscape(escapedComputeData), nil)
-	isABCI, isCompute, inv, contracts := inspectRPCABCI(escapedComputeReq, nil, nil)
-	if !isABCI || !isCompute || inv || len(contracts) != 1 || contracts[0] != contract {
-		t.Fatalf("inspectRPCABCI JSON-escaped quoted data = (%v,%v,%v,%v), want (true,true,false,[%s])",
-			isABCI, isCompute, inv, contracts, contract)
+	isABCI, isCompute, isSim, inv, contracts := inspectRPCABCI(escapedComputeReq, nil, nil)
+	if !isABCI || !isCompute || isSim || inv || len(contracts) != 1 || contracts[0] != contract {
+		t.Fatalf("inspectRPCABCI JSON-escaped quoted data = (%v,%v,%v,%v,%v), want (true,true,false,false,[%s])",
+			isABCI, isCompute, isSim, inv, contracts, contract)
 	}
 	// Legitimate JSON-escaped quoted protobuf starting with \u000a (PageRequest{limit: 50}) is allowed on GET /abci_query.
 	escapedValidPageURI := `/abci_query?path=` + url.QueryEscape(`"/cosmos.auth.v1beta1.Query/Accounts"`) +

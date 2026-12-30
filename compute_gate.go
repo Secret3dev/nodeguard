@@ -792,8 +792,8 @@ func newComputeGate(g *Guard, poolName string, pc parsedCompute) *ComputeGate {
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           dialFn,
-		MaxIdleConns:          512,
-		MaxIdleConnsPerHost:   HardPerNodeCap * 2,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
@@ -1182,9 +1182,9 @@ func (cg *ComputeGate) ServeComputeManyWithRelease(w http.ResponseWriter, r *htt
 	}
 }
 
-// isComputePath returns true for paths that resolve under compute, CosmWasm,
-// or transaction simulation endpoints once percent-encoding and dot segments
-// are decoded and cleaned.
+// isComputePath returns true for paths that resolve under compute or CosmWasm
+// endpoints once percent-encoding and dot segments are decoded and cleaned.
+// Transaction simulation paths are matched separately by isSimulatePath.
 func isComputePath(p string) bool {
 	return isComputeClean(decodePathLenient(p))
 }
@@ -1195,8 +1195,7 @@ func isComputeClean(p string) bool {
 		clean == "/secret/compute" || strings.HasPrefix(clean, secretComputePrefix) ||
 		strings.HasPrefix(clean, secretComputeDotPrefix) ||
 		clean == "/cosmwasm/wasm" || strings.HasPrefix(clean, cosmwasmWasmPrefix) ||
-		strings.HasPrefix(clean, cosmwasmWasmDotPrefix) ||
-		clean == lcdTxSimulatePath || clean == grpcWebTxSimulatePath
+		strings.HasPrefix(clean, cosmwasmWasmDotPrefix)
 }
 
 // ComputeSnapshot is the status of the compute gate on /_health.
