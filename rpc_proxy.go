@@ -1,7 +1,7 @@
 package main
 
 // RPC and LCD reverse proxy handlers. Each handler runs optional User-Agent
-// rate limits, buffers the request body (up to 4 MiB), runs the policy check,
+// rate limits, buffers the request body (up to 16 MiB), runs the policy check,
 // routes to the host's configured pool (or default pool), applies bounded
 // concurrency gates for heavy abci_query and compute paths, and proxies to a
 // healthy backend. The RPC handler also routes /websocket to the WebSocket
@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	maxABCIResponseBytes       = 8 << 20  // 8 MiB buffered ABCI response cap for early slot release
+	maxABCIResponseBytes       = 16 << 20 // 16 MiB buffered gated response cap for early slot release
 	maxCacheFetchBytes         = 16 << 20 // 16 MiB max response read during cache-miss fetch
 	bodyReadChunkBytes         = 32 << 10
 	maxPerIPInflightBodyBytes  = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies

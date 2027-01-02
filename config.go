@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	maxBodyBytes = 4 << 20 // 4 MiB body read limit
+	maxBodyBytes = 16 << 20 // 16 MiB body read limit
 	maxBackends  = 256
 	maxPools     = 64
 	maxHosts     = 256
