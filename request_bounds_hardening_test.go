@@ -192,13 +192,13 @@ func TestRPCV1PrefixNormalization(t *testing.T) {
 
 func TestSlowReaderReleasesComputeAndContractSlotsImmediately(t *testing.T) {
 	payload2M := bytes.Repeat([]byte("a"), 2<<20)
-	payload9M := bytes.Repeat([]byte("b"), 9<<20)
+	payloadOverCap := bytes.Repeat([]byte("b"), maxABCIResponseBytes+(1<<20))
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/health" || r.URL.Path == "/cosmos/base/tendermint/v1beta1/node_info":
 			w.Write([]byte(`{"ok":true}`))
 		case strings.Contains(r.URL.Path, "/large"):
-			w.Write(payload9M)
+			w.Write(payloadOverCap)
 		case strings.Contains(r.URL.Path, "/medium"):
 			w.Write(payload2M)
 		default:
@@ -244,7 +244,7 @@ func TestSlowReaderReleasesComputeAndContractSlotsImmediately(t *testing.T) {
 
 	contract := testBech32Addr("secret", 101)
 
-	// A. <= 8 MiB compute reply to slow reader releases compute + contract slot immediately.
+	// A. <= 16 MiB compute reply to slow reader releases compute + contract slot immediately.
 	c1 := openStalled(lcdAddr, fmt.Sprintf("GET /compute/v1beta1/query/%s/medium HTTP/1.1\r\nHost: lcd.example.com\r\nX-Forwarded-For: 198.51.100.1\r\n\r\n", contract))
 	defer c1.Close()
 
@@ -264,7 +264,7 @@ func TestSlowReaderReleasesComputeAndContractSlotsImmediately(t *testing.T) {
 		t.Fatalf("compute/contract slot stayed held while slow reader stalled (in_flight=%d)", g.gate.snapshot().Backends[0].InFlight)
 	}
 
-	// B. > 8 MiB compute reply to slow reader returns 502 and frees compute slot immediately.
+	// B. > 16 MiB compute reply to slow reader returns 502 and frees compute slot immediately.
 	contract2 := testBech32Addr("secret", 102)
 	c2 := openStalled(lcdAddr, fmt.Sprintf("GET /compute/v1beta1/query/%s/large HTTP/1.1\r\nHost: lcd.example.com\r\nX-Forwarded-For: 198.51.100.3\r\n\r\n", contract2))
 	defer c2.Close()
@@ -282,12 +282,12 @@ func TestSlowReaderReleasesComputeAndContractSlotsImmediately(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !okAfterLarge {
-		t.Fatalf(">8 MiB compute reply held slot during slow read (in_flight=%d)", g.gate.snapshot().Backends[0].InFlight)
+		t.Fatalf(">16 MiB compute reply held slot during slow read (in_flight=%d)", g.gate.snapshot().Backends[0].InFlight)
 	}
 
-	// Verify direct > 8 MiB compute request returns 502.
+	// Verify direct > 16 MiB compute request returns 502.
 	if code, _, _ := httpGetIP(t, "http://"+lcdAddr+"/compute/v1beta1/query/"+contract2+"/large", "198.51.100.5"); code != http.StatusBadGateway {
-		t.Fatalf(">8 MiB compute response: got %d, want 502", code)
+		t.Fatalf(">16 MiB compute response: got %d, want 502", code)
 	}
 
 	// C. Buffered ABCI compute reply releases BOTH ABCI slot AND per-contract slot before writing to slow reader.
@@ -297,7 +297,7 @@ func TestSlowReaderReleasesComputeAndContractSlotsImmediately(t *testing.T) {
 	defer c3.Close()
 
 	// Make backend respond 2 MiB on /abci_query with tag=medium by hitting /medium? Wait: abci_query uses /abci_query path.
-	// Use dedicated slow-reply ABCI test below for exact 2 MiB + 9 MiB ABCI replies.
+	// Use dedicated slow-reply ABCI test below for exact 2 MiB + >16 MiB ABCI replies.
 	_ = c3
 
 	abciUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -306,8 +306,8 @@ func TestSlowReaderReleasesComputeAndContractSlotsImmediately(t *testing.T) {
 			w.Write([]byte(`{"ok":true}`))
 		case r.URL.Query().Get("size") == "2m":
 			w.Write(payload2M)
-		case r.URL.Query().Get("size") == "9m":
-			w.Write(payload9M)
+		case r.URL.Query().Get("size") == "over":
+			w.Write(payloadOverCap)
 		default:
 			w.Write([]byte(`{"ok":true}`))
 		}
@@ -341,23 +341,23 @@ func TestSlowReaderReleasesComputeAndContractSlotsImmediately(t *testing.T) {
 		t.Fatalf("ABCI/contract slot stayed held for slow reader (in_flight=%d)", g2.abciGate.snapshot().Backends[0].InFlight)
 	}
 
-	// D. > 8 MiB ABCI reply returns 502 and releases slot immediately.
-	cABCI9M := openStalled(rpcAddr2, "GET /abci_query?path=%22/store/acc/key%22&size=9m HTTP/1.1\r\nHost: rpc.example.com\r\nX-Forwarded-For: 198.51.100.12\r\n\r\n")
-	defer cABCI9M.Close()
+	// D. > 16 MiB ABCI reply returns 502 and releases slot immediately.
+	cABCIOver := openStalled(rpcAddr2, "GET /abci_query?path=%22/store/acc/key%22&size=over HTTP/1.1\r\nHost: rpc.example.com\r\nX-Forwarded-For: 198.51.100.12\r\n\r\n")
+	defer cABCIOver.Close()
 	deadline = time.Now().Add(3 * time.Second)
-	okABCI9M := false
+	okABCIOver := false
 	for time.Now().Before(deadline) {
 		if g2.abciGate.snapshot().Backends[0].InFlight == 0 {
-			okABCI9M = true
+			okABCIOver = true
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if !okABCI9M {
-		t.Fatalf(">8 MiB ABCI reply held slot (in_flight=%d)", g2.abciGate.snapshot().Backends[0].InFlight)
+	if !okABCIOver {
+		t.Fatalf(">16 MiB ABCI reply held slot (in_flight=%d)", g2.abciGate.snapshot().Backends[0].InFlight)
 	}
-	if code, _, _ := httpGetIP(t, "http://"+rpcAddr2+"/abci_query?path=%22/store/acc/key%22&size=9m", "198.51.100.13"); code != http.StatusBadGateway {
-		t.Fatalf(">8 MiB ABCI reply: got %d, want 502", code)
+	if code, _, _ := httpGetIP(t, "http://"+rpcAddr2+"/abci_query?path=%22/store/acc/key%22&size=over", "198.51.100.13"); code != http.StatusBadGateway {
+		t.Fatalf(">16 MiB ABCI reply: got %d, want 502", code)
 	}
 }
 

@@ -1,7 +1,7 @@
 package main
 
 // RPC and LCD reverse proxy handlers. Each handler runs optional User-Agent
-// rate limits, buffers the request body (up to 4 MiB), runs the policy check,
+// rate limits, buffers the request body (up to 16 MiB), runs the policy check,
 // routes to the host's configured pool (or default pool), applies bounded
 // concurrency gates for heavy abci_query and compute paths, and proxies to a
 // healthy backend. The RPC handler also routes /websocket to the WebSocket
@@ -28,11 +28,11 @@ import (
 )
 
 const (
-	maxABCIResponseBytes       = 8 << 20  // 8 MiB buffered ABCI response cap for early slot release
+	maxABCIResponseBytes       = 16 << 20 // 16 MiB buffered gated response cap for early slot release
 	maxCacheFetchBytes         = 16 << 20 // 16 MiB max response read during cache-miss fetch
 	bodyReadChunkBytes         = 32 << 10
-	maxPerIPInflightBodyBytes  = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight request bodies
-	maxPerIPInflightReplyBytes = 32 << 20 // 32 MiB per-IP ceiling on buffered in-flight replies
+	maxPerIPInflightBodyBytes  = 64 << 20 // 64 MiB per-IP ceiling on buffered in-flight request bodies (4 x 16 MiB)
+	maxPerIPInflightReplyBytes = 64 << 20 // 64 MiB per-IP ceiling on buffered in-flight replies (4 x 16 MiB)
 	defaultErrorWriteTimeout   = 5 * time.Second
 )
 
@@ -1495,8 +1495,27 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, reqBody *
 			return
 		}
 
+		// Reject non-HEAD responses that already declare a Content-Length above
+		// the cap before buffering or charging the reply budget.
+		if r.Method != http.MethodHead && resp.ContentLength > maxABCIResponseBytes {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			cancel()
+			gate.releaseCompute(b, isCompute, clientIP)
+			if releaseContract != nil {
+				releaseContract()
+			}
+			reqBody.releaseAll()
+			b.errors.Add(1)
+			g.setErrorWriteDeadline(w)
+			http.Error(w, "response too large", http.StatusBadGateway)
+			flushResponse(w)
+			return
+		}
+
 		// Read up to maxABCIResponseBytes while holding the gate slot and
-		// charging each chunk to the shared in-flight reply memory budget.
+		// charging each chunk (or upfront declared Content-Length) to the
+		// shared in-flight reply memory budget.
 		var (
 			buf          []byte
 			heldReply    int64
@@ -1511,28 +1530,49 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, reqBody *
 		}
 		defer releaseReply()
 
-		var chunk [bodyReadChunkBytes]byte
-		lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
-		for {
-			n, err := lr.Read(chunk[:])
-			if n > 0 {
-				if !g.replyBudget.tryAcquire(clientIP, int64(n), replyLimit, replyIPLimit) {
-					budgetDenied = true
+		if r.Method != http.MethodHead && resp.ContentLength > 0 {
+			if !g.replyBudget.tryAcquire(clientIP, resp.ContentLength, replyLimit, replyIPLimit) {
+				budgetDenied = true
+			} else {
+				heldReply = resp.ContentLength
+				buf = make([]byte, 0, resp.ContentLength)
+			}
+		}
+
+		if !budgetDenied {
+			var chunk [bodyReadChunkBytes]byte
+			lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
+			for {
+				n, err := lr.Read(chunk[:])
+				if n > 0 {
+					need := int64(len(buf)+n) - heldReply
+					if need > 0 {
+						if !g.replyBudget.tryAcquire(clientIP, need, replyLimit, replyIPLimit) {
+							budgetDenied = true
+							break
+						}
+						heldReply += need
+					}
+					buf = append(buf, chunk[:n]...)
+				}
+				if err == io.EOF {
 					break
 				}
-				heldReply += int64(n)
-				buf = append(buf, chunk[:n]...)
+				if err != nil {
+					readErr = err
+					break
+				}
 			}
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				readErr = err
-				break
+			if !budgetDenied && readErr == nil && int64(len(buf)) < heldReply {
+				excess := heldReply - int64(len(buf))
+				g.replyBudget.release(clientIP, excess)
+				heldReply -= excess
 			}
 		}
 
 		if budgetDenied {
+			buf = nil
+			releaseReply()
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			cancel()
@@ -1541,7 +1581,6 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, reqBody *
 				releaseContract()
 			}
 			reqBody.releaseAll()
-			releaseReply()
 			g.setErrorWriteDeadline(w)
 			writeReplyBudget503(w)
 			flushResponse(w)
@@ -2066,11 +2105,27 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 			}
 		}()
 
-		lr := io.LimitReader(resp.Body, maxCacheFetchBytes+1)
+		fetchCap := maxCacheFetchBytes
+		if gatedLCD {
+			fetchCap = maxABCIResponseBytes
+		}
+		if r.Method != http.MethodHead && resp.ContentLength > int64(fetchCap) {
+			if gatedLCD {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				return nil, false, &cacheFetchStatusError{status: http.StatusBadGateway, msg: "response too large"}
+			}
+			return nil, false, errCacheBypass
+		}
+		lr := io.LimitReader(resp.Body, int64(fetchCap)+1)
 		for {
 			n, rerr := lr.Read(chunk[:])
 			if n > 0 {
 				if !g.replyBudget.tryAcquire(leaderIP, int64(n), replyLimit, replyIPLimit) {
+					body = nil
+					if heldReply > 0 {
+						g.replyBudget.release(leaderIP, heldReply)
+						heldReply = 0
+					}
 					if !gatedLCD {
 						return nil, false, errCacheBypass
 					}
@@ -2091,7 +2146,7 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 				return nil, false, rerr
 			}
 		}
-		if len(body) > maxCacheFetchBytes {
+		if len(body) > fetchCap {
 			if gatedLCD {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				return nil, false, &cacheFetchStatusError{status: http.StatusBadGateway, msg: "response too large"}

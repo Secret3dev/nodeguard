@@ -24,7 +24,7 @@ server {
     ssl_certificate     /etc/ssl/certs/rpc.example.com.pem;
     ssl_certificate_key /etc/ssl/private/rpc.example.com.key;
 
-    client_max_body_size 4m;
+    client_max_body_size 16m;
 
     location = /_health {
         return 404;
@@ -61,7 +61,7 @@ server {
     ssl_certificate     /etc/ssl/certs/lcd.example.com.pem;
     ssl_certificate_key /etc/ssl/private/lcd.example.com.key;
 
-    client_max_body_size 4m;
+    client_max_body_size 16m;
 
     location = /_health {
         return 404;

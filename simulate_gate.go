@@ -448,6 +448,22 @@ func (sg *SimulateGate) serveSimulateAttempt(w http.ResponseWriter, r *http.Requ
 		return false, false
 	}
 
+	if r.Method != http.MethodHead && resp.ContentLength > maxABCIResponseBytes {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		cancel()
+		releaseSlot()
+		if releaseLimit != nil {
+			releaseLimit()
+		}
+		reqBody.releaseAll()
+		b.errors.Add(1)
+		sg.guard.setErrorWriteDeadline(w)
+		http.Error(w, "simulate response too large", http.StatusBadGateway)
+		flushResponse(w)
+		return false, false
+	}
+
 	var (
 		buf          []byte
 		heldReply    int64
@@ -462,28 +478,49 @@ func (sg *SimulateGate) serveSimulateAttempt(w http.ResponseWriter, r *http.Requ
 	}
 	defer releaseReply()
 
-	var chunk [bodyReadChunkBytes]byte
-	lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
-	for {
-		n, rerr := lr.Read(chunk[:])
-		if n > 0 {
-			if sg.guard != nil && !sg.guard.replyBudget.tryAcquire(clientIP, int64(n), replyLimit, replyIPLimit) {
-				budgetDenied = true
+	if r.Method != http.MethodHead && resp.ContentLength > 0 && sg.guard != nil {
+		if !sg.guard.replyBudget.tryAcquire(clientIP, resp.ContentLength, replyLimit, replyIPLimit) {
+			budgetDenied = true
+		} else {
+			heldReply = resp.ContentLength
+			buf = make([]byte, 0, resp.ContentLength)
+		}
+	}
+
+	if !budgetDenied {
+		var chunk [bodyReadChunkBytes]byte
+		lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
+		for {
+			n, rerr := lr.Read(chunk[:])
+			if n > 0 {
+				need := int64(len(buf)+n) - heldReply
+				if need > 0 {
+					if sg.guard != nil && !sg.guard.replyBudget.tryAcquire(clientIP, need, replyLimit, replyIPLimit) {
+						budgetDenied = true
+						break
+					}
+					heldReply += need
+				}
+				buf = append(buf, chunk[:n]...)
+			}
+			if rerr == io.EOF {
 				break
 			}
-			heldReply += int64(n)
-			buf = append(buf, chunk[:n]...)
+			if rerr != nil {
+				readErr = rerr
+				break
+			}
 		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			readErr = rerr
-			break
+		if !budgetDenied && readErr == nil && int64(len(buf)) < heldReply && sg.guard != nil {
+			excess := heldReply - int64(len(buf))
+			sg.guard.replyBudget.release(clientIP, excess)
+			heldReply -= excess
 		}
 	}
 
 	if budgetDenied {
+		buf = nil
+		releaseReply()
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		cancel()
@@ -492,7 +529,6 @@ func (sg *SimulateGate) serveSimulateAttempt(w http.ResponseWriter, r *http.Requ
 			releaseLimit()
 		}
 		reqBody.releaseAll()
-		releaseReply()
 		sg.guard.setErrorWriteDeadline(w)
 		writeReplyBudget503(w)
 		flushResponse(w)
