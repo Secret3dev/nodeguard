@@ -24,9 +24,9 @@ const (
 	defaultWSMsgsBurst           = 120
 	defaultWSAppIdleTimeoutMS    = 15 * 60 * 1000 // 15 minutes without application frames
 	maxWSAppIdleTimeoutMS        = 24 * 60 * 60 * 1000
-	defaultMaxInflightBodyBytes  = int64(256 << 20) // 256 MiB global in-flight body budget
+	defaultMaxInflightBodyBytes  = int64(512 << 20) // 512 MiB global in-flight body budget (64 MiB/IP = 4 x 16 MiB)
 	maxMaxInflightBodyBytes      = int64(16 << 30)  // 16 GiB upper bound
-	defaultMaxInflightReplyBytes = int64(256 << 20) // 256 MiB global in-flight reply budget
+	defaultMaxInflightReplyBytes = int64(512 << 20) // 512 MiB global in-flight reply budget (64 MiB/IP = 4 x 16 MiB)
 	maxMaxInflightReplyBytes     = int64(16 << 30)  // 16 GiB upper bound
 	defaultRPCListen             = "127.0.0.1:18657"
 	defaultLCDListen             = "127.0.0.1:18317"

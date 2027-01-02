@@ -32,7 +32,13 @@ const (
 	maxJSONRPCErrorIDBytes       = 256
 	maxJSONRPCParamsArray        = 16
 	maxJSONRPCParamsDuplicates   = 32
+	maxJSONRPCObjectKeys         = 64
 	maxABCIQueryDuplicates       = 8
+	maxABCIPathBytes             = 4096
+	maxSearchQueryBytes          = 4096
+	maxPrimaryParamRawBytes      = 6*maxABCIPathBytes + 2
+	maxSearchPredicates          = 32
+	maxContractFieldBytes        = 256
 	maxPBFields                  = 4096
 	maxPBGroupDepth              = 64
 	maxGRPCWebFrames             = 64
@@ -112,6 +118,9 @@ func decodeRepeated(s string) string {
 }
 
 func isBlockedABCIPath(p string) bool {
+	if len(p) > maxABCIPathBytes {
+		return true
+	}
 	for _, c := range []string{p, decodeRepeated(p)} {
 		for _, seg := range strings.Split(strings.ToLower(c), "/") {
 			if strings.TrimSpace(seg) == "subspace" {
@@ -203,6 +212,9 @@ func isValidSearchKey(k string) bool {
 // comparison predicates outside single quotes, rejecting unbalanced quotes,
 // OR/EXISTS/CONTAINS operators, and malformed predicates.
 func parseSearchPredicates(q string) ([]searchPredicate, bool) {
+	if len(q) > maxSearchQueryBytes {
+		return nil, false
+	}
 	q = strings.TrimSpace(q)
 	if q == "" {
 		return nil, false
@@ -227,6 +239,9 @@ func parseSearchPredicates(q string) ([]searchPredicate, bool) {
 			rem := q[i:]
 			if len(rem) >= 3 && strings.EqualFold(rem[:3], "and") && (len(rem) == 3 || !isSearchIdentChar(rem[3])) {
 				parts = append(parts, q[start:i])
+				if len(parts) >= maxSearchPredicates {
+					return nil, false
+				}
 				i += 2
 				start = i + 1
 				continue
@@ -246,6 +261,9 @@ func parseSearchPredicates(q string) ([]searchPredicate, bool) {
 		return nil, false
 	}
 	parts = append(parts, q[start:])
+	if len(parts) > maxSearchPredicates {
+		return nil, false
+	}
 
 	preds := make([]searchPredicate, 0, len(parts))
 	for _, seg := range parts {
@@ -329,6 +347,9 @@ func parseStrictDecimalUint(s string) (uint64, bool) {
 // and include at least one narrow selector (tx.hash, bounded/exact tx.height,
 // or an allowlisted address/packet/proposal key; block.height for block_search).
 func isBoundedSearchClauses(kind string, clauses []string) bool {
+	if len(clauses) > maxSearchPredicates {
+		return false
+	}
 	heightKey := "tx.height"
 	if kind == "block" {
 		heightKey = "block.height"
@@ -342,6 +363,9 @@ func isBoundedSearchClauses(kind string, clauses []string) bool {
 		nonEmpty = true
 		preds, ok := parseSearchPredicates(raw)
 		if !ok {
+			return false
+		}
+		if len(allPreds)+len(preds) > maxSearchPredicates {
 			return false
 		}
 		// Also verify repeated percent-decoding cannot introduce hidden operators.
@@ -591,6 +615,9 @@ func checkMethodArgs(method string, args map[string][]string, dataMode abciDataM
 	switch method {
 	case "abci_query":
 		for _, p := range args["path"] {
+			if len(p) > maxABCIPathBytes {
+				return reasonParse
+			}
 			if isBlockedABCIPath(p) {
 				return reasonSubspace
 			}
@@ -840,7 +867,12 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 		var lastExactPrimary string
 		var otherPrimaryVals []string
 		isSearch := method == "tx_search" || method == "block_search"
+		paramKeys := 0
 		for dec.More() {
+			paramKeys++
+			if paramKeys > maxJSONRPCObjectKeys {
+				return nil, false
+			}
 			kt, err := dec.Token()
 			if err != nil {
 				return nil, false
@@ -855,6 +887,9 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 			}
 			lk := strings.ToLower(strings.TrimSpace(key))
 			if lk == an {
+				if len(raw) > maxPrimaryParamRawBytes {
+					return nil, false
+				}
 				s, ok := stringArg(raw)
 				if !ok {
 					return nil, false
@@ -931,6 +966,9 @@ func paramsArgs(method string, params json.RawMessage) (map[string][]string, boo
 		if len(a) == 0 {
 			args[names[0]] = []string{""}
 			return args, true
+		}
+		if len(a[0]) > maxPrimaryParamRawBytes {
+			return nil, false
 		}
 		s, ok := stringArg(a[0])
 		if !ok {
@@ -1022,7 +1060,12 @@ func rawObjectHasSubMethod(raw json.RawMessage) bool {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return false
 	}
+	keys := 0
 	for dec.More() {
+		keys++
+		if keys > maxJSONRPCObjectKeys {
+			return false
+		}
 		kt, err := dec.Token()
 		if err != nil {
 			return false
@@ -1133,7 +1176,12 @@ func rawObjectHasABCIMethod(raw json.RawMessage) bool {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return false
 	}
+	keys := 0
 	for dec.More() {
+		keys++
+		if keys > maxJSONRPCObjectKeys {
+			return false
+		}
 		kt, err := dec.Token()
 		if err != nil {
 			return false
@@ -1169,7 +1217,12 @@ func rawObjectHasSearchMethod(raw json.RawMessage) bool {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return false
 	}
+	keys := 0
 	for dec.More() {
+		keys++
+		if keys > maxJSONRPCObjectKeys {
+			return false
+		}
 		kt, err := dec.Token()
 		if err != nil {
 			return false
@@ -1216,7 +1269,12 @@ func rawObjectHasHeavyRPCMethod(raw json.RawMessage) bool {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return false
 	}
+	keys := 0
 	for dec.More() {
+		keys++
+		if keys > maxJSONRPCObjectKeys {
+			return false
+		}
 		kt, err := dec.Token()
 		if err != nil {
 			return false
@@ -1425,8 +1483,12 @@ func CheckJSONRPC(body []byte) RPCVerdict {
 		for _, item := range reqs {
 			r := item.req
 			v.IDs = append(v.IDs, r.ID)
-			if why := checkRPCRequest(r); why != allow && v.Reason == allow {
+			if v.Reason != allow {
+				continue
+			}
+			if why := checkRPCRequest(r); why != allow {
 				v.Reason = why
+				continue
 			}
 			method := strings.ToLower(strings.TrimSpace(r.Method))
 			switch method {
@@ -1676,6 +1738,9 @@ func CheckLCDURI(method string, u *url.URL, body bool) Reason {
 	if clean == lcdABCIQueryPath {
 		paths := valuesFold(query, "path")
 		for _, p := range paths {
+			if len(p) > maxABCIPathBytes {
+				return reasonParse
+			}
 			if isBlockedABCIPath(p) {
 				return reasonSubspace
 			}
@@ -2145,9 +2210,12 @@ var unboundedPaginatedGRPCPageField = map[string]uint64{
 }
 
 func isGRPCQueryPath(rawPath string) (string, bool) {
+	if len(rawPath) > maxABCIPathBytes {
+		return "", false
+	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(rawPath))))
 	trimmed := strings.TrimPrefix(clean, "/")
-	segs := strings.Split(trimmed, "/")
+	segs := strings.SplitN(trimmed, "/", 3)
 	if len(segs) != 2 || segs[0] == "" || segs[1] == "" {
 		return "", false
 	}
@@ -2323,6 +2391,9 @@ func checkGRPCMessagePagination(clean string, m []byte, skipParseOnNonPaginated 
 		var innerDatas [][]byte
 		for _, f := range fields {
 			if f.num == 2 && f.wire == 2 {
+				if len(f.bytes) > maxABCIPathBytes {
+					return reasonParse
+				}
 				p := string(f.bytes)
 				if isBlockedABCIPath(p) {
 					return reasonSubspace
@@ -2553,23 +2624,34 @@ func CheckGRPCWeb(rawPath, contentType string, body []byte) Reason {
 
 // ---- form bodies ----------------------------------------------------------
 
-func bodyForm(method, contentType string, body []byte) url.Values {
+func bodyForm(method, contentType string, body []byte) (url.Values, bool) {
 	if method != http.MethodPost && method != http.MethodPut && method != http.MethodPatch {
-		return nil
+		return nil, true
 	}
 	if len(body) == 0 || contentType == "" {
-		return nil
+		return nil, true
 	}
+	isForm := isFormContentType(contentType)
 	r, err := http.NewRequest(method, "/", bytes.NewReader(body))
 	if err != nil {
-		return nil
+		return nil, !isForm
 	}
+	// Wrap body in MaxBytesReader so Go's ParseForm honors maxBodyBytes (16 MiB)
+	// rather than stopping at its hardcoded 10 MiB default and silently skipping
+	// RPC policy checks on 10..16 MiB form bodies.
+	r.Body = http.MaxBytesReader(nil, r.Body, maxBodyBytes+1)
 	r.Header.Set("Content-Type", contentType)
-	_ = r.ParseMultipartForm(int64(len(body)) + 1)
+	err = r.ParseMultipartForm(int64(len(body)) + 1)
 	if r.MultipartForm != nil {
 		_ = r.MultipartForm.RemoveAll()
 	}
-	return r.PostForm
+	if err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		if isForm {
+			return nil, false
+		}
+		return nil, true
+	}
+	return r.PostForm, true
 }
 
 // CheckRPC runs the full RPC policy check for one request.
@@ -2599,7 +2681,11 @@ func CheckRPC(withBody bool, method, uri, contentType string, body []byte) (Reas
 	}
 	var form url.Values
 	if withBody {
-		form = bodyForm(method, contentType, body)
+		var formOK bool
+		form, formOK = bodyForm(method, contentType, body)
+		if !formOK {
+			return reasonParse, nil
+		}
 	}
 	uriWhy := CheckRPCURI(method, u, form)
 	var jsonVerdict *RPCVerdict
@@ -2657,7 +2743,10 @@ func inspectRPCABCI(r *http.Request, body []byte, v *RPCVerdict) (isABCI, isComp
 	}
 	isABCI = true
 	query, _ := url.ParseQuery(r.URL.RawQuery)
-	form := bodyForm(r.Method, r.Header.Get("Content-Type"), body)
+	form, formOK := bodyForm(r.Method, r.Header.Get("Content-Type"), body)
+	if !formOK {
+		return true, false, false, true, nil
+	}
 	pathRaws := append(valuesFold(query, "path"), valuesFold(form, "path")...)
 	var computePaths []string
 	for _, raw := range pathRaws {

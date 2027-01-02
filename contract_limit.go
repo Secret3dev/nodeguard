@@ -121,10 +121,13 @@ func isContractAddr(s string) bool {
 // splits on '/' without path cleaning or percent-decoding and dispatches to
 // simulation whenever the first two path segments are "app" and "simulate".
 func isRawABCISimulatePath(raw string) bool {
+	if len(raw) > maxABCIPathBytes {
+		return false
+	}
 	s := strings.TrimSpace(raw)
 	for _, cand := range []string{s, decodePathLenient(s)} {
 		trimmed := strings.TrimPrefix(cand, "/")
-		segs := strings.Split(trimmed, "/")
+		segs := strings.SplitN(trimmed, "/", 3)
 		if len(segs) >= 2 && strings.EqualFold(segs[0], "app") && strings.EqualFold(segs[1], "simulate") {
 			return true
 		}
@@ -135,6 +138,9 @@ func isRawABCISimulatePath(raw string) bool {
 // isABCIComputePath reports whether an abci_query path targets a compute or
 // CosmWasm handler (transaction simulation is gated separately by SimulateGate).
 func isABCIComputePath(p string) bool {
+	if len(p) > maxABCIPathBytes {
+		return false
+	}
 	clean := strings.ToLower(path.Clean("/" + decodePathLenient(strings.TrimSpace(p))))
 	return strings.HasPrefix(clean, secretComputeDotPrefix) ||
 		strings.HasPrefix(clean, "/compute.") ||
@@ -159,7 +165,10 @@ func extractContractFromProtobuf(data []byte) (string, bool) {
 	hasField1 := false
 	for _, f := range fields {
 		if f.num == 1 && f.wire == 2 {
-			lastField1 = strings.ToLower(strings.TrimSpace(string(f.bytes)))
+			if len(f.bytes) > maxContractFieldBytes {
+				return "", false
+			}
+			lastField1 = strings.Clone(strings.ToLower(strings.TrimSpace(string(f.bytes))))
 			hasField1 = true
 		}
 	}

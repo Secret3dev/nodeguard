@@ -955,6 +955,22 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 		return false, false
 	}
 
+	if resp.ContentLength > maxABCIResponseBytes {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		cancel()
+		releaseSlot()
+		if releaseContract != nil {
+			releaseContract()
+		}
+		reqBody.releaseAll()
+		b.errors.Add(1)
+		cg.guard.setErrorWriteDeadline(w)
+		http.Error(w, "compute response too large", http.StatusBadGateway)
+		flushResponse(w)
+		return false, false
+	}
+
 	// Buffer up to maxABCIResponseBytes against replyBudget so compute and
 	// per-contract slots are released before writing to potentially slow clients.
 	var (
@@ -971,28 +987,48 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 	}
 	defer releaseReply()
 
-	var chunk [bodyReadChunkBytes]byte
-	lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
-	for {
-		n, rerr := lr.Read(chunk[:])
-		if n > 0 {
-			if cg.guard != nil && !cg.guard.replyBudget.tryAcquire(clientIP, int64(n), replyLimit, replyIPLimit) {
-				budgetDenied = true
+	if resp.ContentLength > 0 && cg.guard != nil {
+		if !cg.guard.replyBudget.tryAcquire(clientIP, resp.ContentLength, replyLimit, replyIPLimit) {
+			budgetDenied = true
+		} else {
+			heldReply = resp.ContentLength
+		}
+	}
+
+	if !budgetDenied {
+		var chunk [bodyReadChunkBytes]byte
+		lr := io.LimitReader(resp.Body, maxABCIResponseBytes+1)
+		for {
+			n, rerr := lr.Read(chunk[:])
+			if n > 0 {
+				need := int64(len(buf)+n) - heldReply
+				if need > 0 {
+					if cg.guard != nil && !cg.guard.replyBudget.tryAcquire(clientIP, need, replyLimit, replyIPLimit) {
+						budgetDenied = true
+						break
+					}
+					heldReply += need
+				}
+				buf = append(buf, chunk[:n]...)
+			}
+			if rerr == io.EOF {
 				break
 			}
-			heldReply += int64(n)
-			buf = append(buf, chunk[:n]...)
+			if rerr != nil {
+				readErr = rerr
+				break
+			}
 		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			readErr = rerr
-			break
+		if !budgetDenied && readErr == nil && int64(len(buf)) < heldReply && cg.guard != nil {
+			excess := heldReply - int64(len(buf))
+			cg.guard.replyBudget.release(clientIP, excess)
+			heldReply -= excess
 		}
 	}
 
 	if budgetDenied {
+		buf = nil
+		releaseReply()
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		cancel()
@@ -1001,7 +1037,6 @@ func (cg *ComputeGate) serveComputeAttempt(w http.ResponseWriter, r *http.Reques
 			releaseContract()
 		}
 		reqBody.releaseAll()
-		releaseReply()
 		cg.guard.setErrorWriteDeadline(w)
 		writeReplyBudget503(w)
 		flushResponse(w)
