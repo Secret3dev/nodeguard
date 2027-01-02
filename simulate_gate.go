@@ -448,7 +448,7 @@ func (sg *SimulateGate) serveSimulateAttempt(w http.ResponseWriter, r *http.Requ
 		return false, false
 	}
 
-	if resp.ContentLength > maxABCIResponseBytes {
+	if r.Method != http.MethodHead && resp.ContentLength > maxABCIResponseBytes {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		cancel()
@@ -478,11 +478,12 @@ func (sg *SimulateGate) serveSimulateAttempt(w http.ResponseWriter, r *http.Requ
 	}
 	defer releaseReply()
 
-	if resp.ContentLength > 0 && sg.guard != nil {
+	if r.Method != http.MethodHead && resp.ContentLength > 0 && sg.guard != nil {
 		if !sg.guard.replyBudget.tryAcquire(clientIP, resp.ContentLength, replyLimit, replyIPLimit) {
 			budgetDenied = true
 		} else {
 			heldReply = resp.ContentLength
+			buf = make([]byte, 0, resp.ContentLength)
 		}
 	}
 

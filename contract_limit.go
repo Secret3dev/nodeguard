@@ -166,7 +166,9 @@ func extractContractFromProtobuf(data []byte) (string, bool) {
 	for _, f := range fields {
 		if f.num == 1 && f.wire == 2 {
 			if len(f.bytes) > maxContractFieldBytes {
-				return "", false
+				lastField1 = ""
+				hasField1 = false
+				continue
 			}
 			lastField1 = strings.Clone(strings.ToLower(strings.TrimSpace(string(f.bytes))))
 			hasField1 = true

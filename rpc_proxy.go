@@ -1495,9 +1495,9 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, reqBody *
 			return
 		}
 
-		// Reject responses that already declare a Content-Length above the cap
-		// before buffering or charging the reply budget.
-		if resp.ContentLength > maxABCIResponseBytes {
+		// Reject non-HEAD responses that already declare a Content-Length above
+		// the cap before buffering or charging the reply budget.
+		if r.Method != http.MethodHead && resp.ContentLength > maxABCIResponseBytes {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			cancel()
@@ -1530,11 +1530,12 @@ func (g *Guard) serveGatedABCI(w http.ResponseWriter, r *http.Request, reqBody *
 		}
 		defer releaseReply()
 
-		if resp.ContentLength > 0 {
+		if r.Method != http.MethodHead && resp.ContentLength > 0 {
 			if !g.replyBudget.tryAcquire(clientIP, resp.ContentLength, replyLimit, replyIPLimit) {
 				budgetDenied = true
 			} else {
 				heldReply = resp.ContentLength
+				buf = make([]byte, 0, resp.ContentLength)
 			}
 		}
 
@@ -2108,11 +2109,19 @@ func (g *Guard) fetchForCache(ctx context.Context, r *http.Request, pp *parsedPo
 		if gatedLCD {
 			fetchCap = maxABCIResponseBytes
 		}
+		if r.Method != http.MethodHead && resp.ContentLength > int64(fetchCap) {
+			if gatedLCD {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				return nil, false, &cacheFetchStatusError{status: http.StatusBadGateway, msg: "response too large"}
+			}
+			return nil, false, errCacheBypass
+		}
 		lr := io.LimitReader(resp.Body, int64(fetchCap)+1)
 		for {
 			n, rerr := lr.Read(chunk[:])
 			if n > 0 {
 				if !g.replyBudget.tryAcquire(leaderIP, int64(n), replyLimit, replyIPLimit) {
+					body = nil
 					if heldReply > 0 {
 						g.replyBudget.release(leaderIP, heldReply)
 						heldReply = 0
